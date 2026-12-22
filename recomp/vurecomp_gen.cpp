@@ -1251,6 +1251,19 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
     // Tekken 5's skinning program: a hand-written loop runs all vertices but the last ahead of the translated one (vu_ops.hpp)
     if (sticky_split && (name == "vu1_A6D41E2C5599B80E" || name == "vu1_B1257573B31222C2"))  // the old key, and the key since the upstream merge (program_key_moved)
         replace_all(o, "L_1FA0: { ", "L_1FA0:\n#if PS2_VU_DAZ\n    if constexpr (!kSticky) vhand_skin(r.vf[1], mem, i3, i4, i5);\n#endif\n    { ");
+    // SmackDown Here Comes the Pain's two strip programs, half of its vector time: by hand from the first instruction to the kick
+    // (vu_ops.hpp, vhand_strip). A triangle to clip goes through the translated loop once, past the call at its head.
+    struct Strip { const char *name; bool clip; const char *start, *head, *tail; };
+    for (const Strip &t : {Strip{"vu1_A263841B12987404", true, "2A90", "2CA8", "2FD8"}, Strip{"vu1_9F00B30CC2BA4CB2", false, "2AB0", "2CC8", "2DF8"}}) {
+        if (!sticky_split || name != t.name) continue;
+        const auto call = [&](bool start) {
+            return std::format("vhand_strip<{}, {}>(r, mem, fl, n5, n10, n16, n17, i1, i2, i3, i4, i5, i6, i7, i8, i9, i10, i11, {})", t.clip, start, t.clip ? "i12" : "0");
+        };
+        replace_all(o, std::format("L_{}: {{ ", t.start),
+                    std::format("L_{}:\n#if PS2_VU_DAZ\n    if constexpr (!kSticky) {{\n        const VHandStrip done = {};\n        if (done == kStripDone) goto L_{};\n        if (done == kStripStopped) goto L_strip;\n    }}\n#endif\n    {{ ", t.start, call(true), t.tail));
+        replace_all(o, std::format("L_{}: {{ ", t.head),
+                    std::format("L_{}:\n#if PS2_VU_DAZ\n    if constexpr (!kSticky) {{\n        if ({} == kStripDone) goto L_{};\n    }}\nL_strip:\n#endif\n    {{ ", t.head, call(false), t.tail));
+    }
     if (sticky_split) o.insert(0, "template <bool kSticky>\n");
     replace_all(o, "vu::interpret(1, ", "vhop(hop, ");
     if (any_arith) {
@@ -1282,7 +1295,8 @@ namespace ps2::vurecomp {
 // 21: VU0 flag sites nothing reads keep only their sticky status bits; live ones work the flags out from the vector.
 // 22: VU1 programs count the rounds of their loops and give up after 1000000 like the interpreter (#177).
 // 23: adds, subtracts and multiplies round toward zero as the console does (#128).
-const char *const kGeneratorVersion = "vurecomp 23";
+// 24: SmackDown Here Comes the Pain's strip programs call vhand_strip.
+const char *const kGeneratorVersion = "vurecomp 24";
 
 // The key a program is built and found under, worked out from its code: VU0 keeps program_key (the address counts), VU1 has program_key_moved
 // (the same code at any address is one program). A recording of the old kind (VU1, its name holds a key that counted the address) is a

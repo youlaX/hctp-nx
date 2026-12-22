@@ -1,3 +1,6 @@
+#ifdef PS2_DEKO3D_RENDER
+#include "deko/deko_frame.hpp"
+#endif
 #include "gpu.hpp"
 #include "hwdraw.hpp"
 #include "overlay.hpp"
@@ -18,11 +21,12 @@
 // not need one: there the images are the size of what is drawn.
 extern "C" void wgpuRenderPassSetAreaHint(std::uint32_t x, std::uint32_t y, std::uint32_t width, std::uint32_t height);
 #endif
-#if defined(__SWITCH__) && defined(PS2_VULKAN)
+#if (defined(__SWITCH__) && defined(PS2_VULKAN)) || defined(PS2_DEKO3D_RENDER)
 // This shim's own call (vk/wgpu_vk.cpp): a surface on the display itself, for presenting with Vulkan instead of through SDL.
 extern "C" WGPUSurface wgpuCreateViSurface(WGPUInstance instance, void *window);
 // Whether presenting can work at all: a surface whose swap chain could not be made would leave the screen black.
 extern "C" bool wgpuSurfaceHasSwapchain(WGPUSurface surface);
+extern "C" void wgpuDekoOverlay(WGPUSurface surface, const std::uint32_t *rgba, std::uint32_t width, std::uint32_t height, std::uint32_t x, std::uint32_t y);
 #endif
 
 #include <algorithm>
@@ -58,6 +62,10 @@ extern "C" bool wgpuSurfaceHasSwapchain(WGPUSurface surface);
 extern const char kGsShader[];
 extern const char kBlitShader[];
 extern const char kHwRasterShader[];
+
+#ifdef PS2_DEKO_MOCK  // tests/deko_mock: how much of the frame's data counts
+extern "C" void mock_frame_data(std::uint32_t data_bytes, std::uint64_t data_block, std::uint64_t params_block);
+#endif
 
 namespace ps2::gs {
 void swizzle_tables(std::vector<std::uint32_t> &out);
@@ -95,6 +103,38 @@ Mode g_mode = Mode::off;
 bool g_live = false;  // PS2_GPU_HW=1 (experimental, off by default; see the top of hwdraw.cpp): the plain shapes go through the card path
 std::uint64_t g_dispatches[kPipelines] = {}, g_submits = 0;
 std::uint64_t g_mip_setups = 0, g_mip_shapes = 0, g_filter_setups = 0, g_filter_shapes = 0;  // the mipmaps line of stats(): setups and shapes that read levels above 0 / only pick the filter per pixel
+
+// The Switch's native renderer (deko/deko_frame.hpp) or, everywhere else and with PS2_DEKO_NATIVE=0, WebGPU.
+#ifdef PS2_DEKO3D_RENDER
+namespace nat = deko::native;
+bool native() { return nat::on(); }
+#else
+constexpr bool native() { return false; }
+#endif
+void queue_write(WGPUQueue queue, WGPUBuffer buffer, std::uint64_t offset, const void *data, std::size_t size) {
+#ifdef PS2_DEKO3D_RENDER
+    if (native()) return nat::write(buffer, offset, data, size);
+#endif
+    wgpuQueueWriteBuffer(queue, buffer, offset, data, size);
+}
+void drop(WGPUBuffer b) {
+#ifdef PS2_DEKO3D_RENDER
+    if (native()) return nat::drop(b);
+#endif
+    wgpuBufferRelease(b);
+}
+void drop(WGPUBindGroup g) {
+#ifdef PS2_DEKO3D_RENDER
+    if (native()) return nat::drop(g);
+#endif
+    wgpuBindGroupRelease(g);
+}
+void drop(WGPUComputePipeline p) {
+#ifdef PS2_DEKO3D_RENDER
+    if (native()) return nat::drop(p);
+#endif
+    wgpuComputePipelineRelease(p);
+}
 
 WGPUInstance g_instance = nullptr;
 WGPUAdapter g_adapter = nullptr;
@@ -233,6 +273,11 @@ struct HwRun {
     std::uint32_t draw_param;  // the batch's shapes and setups
     int x0, y0, x1, y1;        // the batch's box: the scissor of its shapes
 };
+// a run's blend constant; for a shadow's pieces, times their alpha of 128, the share the shadow takes away (hw_emit)
+double hw_blend_constant(const HwRun &run) {
+    const double fix = static_cast<double>(run.fix) / 128.0;
+    return run.key >> 21 & 1u ? (1.0 - fix) * 255.0 / 128.0 : fix;
+}
 struct HwPass {
     std::uint32_t load_param, draw_param;
     bool load_depth;
@@ -428,7 +473,7 @@ void frame() {
 inline void write(WGPUQueue queue, WGPUBuffer buffer, std::uint64_t offset, const void *data, std::size_t size) {
     Scope s(kWrite);
     if (g_on) g_bytes += size;
-    wgpuQueueWriteBuffer(queue, buffer, offset, data, size);
+    queue_write(queue, buffer, offset, data, size);
 }
 }  // namespace wt
 
@@ -2753,7 +2798,7 @@ std::uint32_t resolve_tex_override(const std::uint32_t *w, std::uint32_t base_w,
     }
     const std::uint32_t dec_offset = kCachedWords + kDecodedWords + g_override_used;
     g_override_used += word_count;
-    wgpuQueueWriteBuffer(g_queue, g_decoded, static_cast<std::uint64_t>(dec_offset) * 4, words.data(), static_cast<std::uint64_t>(word_count) * 4);
+    queue_write(g_queue, g_decoded, static_cast<std::uint64_t>(dec_offset) * 4, words.data(), static_cast<std::uint64_t>(word_count) * 4);
     e.cached_dec = dec_offset | (hd_shift << 28);
     e.dirty = false;
     std::fprintf(stderr, "[gpu] loaded live %ux .png texture override: %s (%ux%u)\n", 1u << hd_shift, e.active_path.c_str(), png_w, png_h);
@@ -3034,6 +3079,11 @@ void hw_plan_decodes(const Batch &b, const std::uint32_t *heads, std::uint32_t s
         // PS2_HW_DECODE_NOUSE=1 (diagnostics): decode as usual but draw from video memory, to tell the decode pass from the decoded read
         static const bool nouse = std::getenv("PS2_HW_DECODE_NOUSE") != nullptr;
         g_arena.data()[setup_offset + i * kSetupWords + 24] = nouse ? 0xFFFFFFFFu : offset;
+        // PS2_TEX_LIST=<frame>: the textures of that frame's batches (where they are, format, palette, where they were decoded to)
+        static const long long list = std::getenv("PS2_TEX_LIST") ? std::atoll(std::getenv("PS2_TEX_LIST")) : -1;
+        if (list >= 0 && static_cast<long long>(frame_count()) == list)
+            std::fprintf(stderr, "[texlist] batch %llu setup %u: tbp %05X tbw %u psm %02X size %ux%u cpsm/csa/slot %X %X %X, covers %llu, decoded at %X, frame %05X fpsm %02X\n", static_cast<unsigned long long>(g_dec_batch), i, w[12], w[13], w[14],
+                         1u << (w[15] & 0xFFu), 1u << (w[15] >> 8), w[16], w[17], w[22], static_cast<unsigned long long>(covered[i]), offset, w[1], w[3]);
         g_hw_dec_px[w[14] & 63u] += covered[i];
     }
 }
@@ -3288,11 +3338,22 @@ struct HwWhy {
     std::uint64_t batches, switched, grown, first, back_colour, back_depth, by_touch;
 } g_hw_why{};
 
+// PS2_HW_WATCH=<lo>,<hi> (block addresses, hex): one line per draw, upload and write-back that touches the top byte of that memory
+bool hw_watched(const Range &r, std::uint8_t planes) {
+    static const char *spec = std::getenv("PS2_HW_WATCH");
+    if (!spec || !(planes & 2u)) return false;
+    static const std::uint64_t lo = std::strtoull(spec, nullptr, 16) * 256;
+    static const std::uint64_t hi = std::strchr(spec, ',') ? std::strtoull(std::strchr(spec, ',') + 1, nullptr, 16) * 256 : lo + 256;
+    return r.overlaps(lo, hi);
+}
+
 // Video memory takes what was drawn into the images and not written back yet
 void hw_write_back(int slot) {
     HwImages &h = g_hw_slot[slot];
     if (!g_hw || !h.valid || (!h.dirty && !h.zdirty)) return;
     const Range drawn = hw_drawn_range(h);
+    if (hw_watched(region(h.fbp, h.fbw, h.fpsm, h.dx0, h.dy0, h.dx1, h.dy1), psm_planes(h.fpsm)))
+        std::fprintf(stderr, "[watch] f%llu write-back fb %X psm %X mask %08X box %d,%d-%d,%d\n", static_cast<unsigned long long>(frame_count()), h.fbp, h.fpsm, h.fbmsk, h.dx0, h.dy0, h.dx1, h.dy1);
     hw_forget(drawn);
     clut_invalidate_range(drawn);
     // Two programs: the colour one (which reads the colour image as a texture) and, when the depth buffer changed too, the one that
@@ -3474,6 +3535,8 @@ void hw_emit(const Batch &b, std::uint32_t prim_offset, std::uint32_t setup_offs
     if (hw_log && frame_count() >= hw_log && frame_count() < hw_log + 3)
         for (std::size_t i = 0; i < b.setups.size() / kSetupWords && i < 6; ++i)
             std::fprintf(stderr, "[hwlog]   setup %zu: s0 %X s7 %X s4 %X\n", i, b.setups[i * kSetupWords], b.setups[i * kSetupWords + 7], b.setups[i * kSetupWords + 4]);
+    if (hw_watched(region(b.fbp, b.fbw, b.fpsm, x0, y0, x1, y1), psm_planes(b.fpsm)))
+        std::fprintf(stderr, "[watch] f%llu draw fb %X psm %X mask %08X z %X prims %u box %d,%d-%d,%d\n", static_cast<unsigned long long>(frame_count()), b.fbp, b.fpsm, b.setups.size() > 4 ? b.setups[4] : 0u, b.zbp, prims, x0, y0, x1, y1);
     // textures of this batch drawn into the images: to video memory first, the fragment shader reads them there
     for (std::size_t i = 0; i < g_batch_reads.size(); ++i) hw_touch(g_batch_reads[i], false, g_batch_read_planes[i]);
     // The first four words of each shape record (setup, kind, box corners), side by side: the three passes below read only these, and
@@ -3546,13 +3609,14 @@ void hw_emit(const Batch &b, std::uint32_t prim_offset, std::uint32_t setup_offs
     }
     const std::uint32_t fbmsk = b.setups.size() > 4 ? b.setups[4] : 0u;
     std::uint32_t load = 0;
+    bool cleared = false;  // the batch's first shape fills the whole box: what memory holds there is never seen
     static const bool stats = std::getenv("PS2_GS_HW_STATS") != nullptr;
-    if (stats && ++g_hw_why.batches % 4000 == 0)
+    if (stats && ++g_hw_why.batches % 100 == 0)
         std::fprintf(stderr, "[gshw] batches %llu: loads for other buffers %llu, for a bigger box %llu, after a change of memory %llu; write-backs %llu (with depth %llu), %llu of them because memory was read or written\n",
                      static_cast<unsigned long long>(g_hw_why.batches), static_cast<unsigned long long>(g_hw_why.switched), static_cast<unsigned long long>(g_hw_why.grown),
                      static_cast<unsigned long long>(g_hw_why.first), static_cast<unsigned long long>(g_hw_why.back_colour), static_cast<unsigned long long>(g_hw_why.back_depth),
                      static_cast<unsigned long long>(g_hw_why.by_touch));
-    if (stats && g_hw_why.batches % 4000 == 0) {
+    if (stats && g_hw_why.batches % 100 == 0) {
         std::fprintf(stderr, "[gshw] draws %llu (split %llu, of them blended %llu); shapes %llu, in split draws %llu\n", g_runs_all, g_runs_split, g_runs_split_blend, g_prims_all, g_prims_split);
         std::fprintf(stderr, "[gshw] decodes %llu (%llu texels), reused %llu, kept found %llu, read in place %llu\n", g_hw_dec_n, g_hw_dec_words, g_hw_dec_reused, g_hw_dec_kept_found, g_hw_dec_skipped);
         std::fprintf(stderr, "[gshw] kept decode refused: coverage %llu, no texture id %llu, no room %llu, size or region %llu\n", g_hw_keep_why[0], g_hw_keep_why[1], g_hw_keep_why[2], g_hw_keep_why[3]);
@@ -3621,12 +3685,25 @@ void hw_emit(const Batch &b, std::uint32_t prim_offset, std::uint32_t setup_offs
                 t.valid = false;
             }
         }
+        // A game that clears its picture and its depth with one sprite starts every frame that way: nothing to load. On the Switch the
+        // two loads were 3 ms of the graphics chip's 20 a frame in Here Comes the Pain. PS2_GS_HW_CLEAR=0 loads them all the same.
+        static const bool clears = !(std::getenv("PS2_GS_HW_CLEAR") && std::getenv("PS2_GS_HW_CLEAR")[0] == '0');
+        if (clears && !depth_only) {
+            const std::uint32_t *const s = b.setups.data() + static_cast<std::size_t>(heads[0]) * kSetupWords;
+            const bool plain = !(s[0] & (8u | 64u | 128u)) && s[4] == 0u && (heads[1] & kKindMask) == 1u;  // no blend or test, no mask
+            const bool depth_too = (s[0] & 512u) && !(s[0] & 32u) && ((s[7] >> 8) & 3u) == 1u;                  // written whatever was there
+            cleared = plain && (depth_too || !need_z) && static_cast<int>(heads[2] & 0xFFFFu) <= lx0 && static_cast<int>(heads[2] >> 16) <= ly0 &&
+                      static_cast<int>(heads[3] & 0xFFFFu) >= lx1 && static_cast<int>(heads[3] >> 16) >= ly1;
+            static std::uint64_t n_cleared = 0, n_loaded = 0;
+            ++(cleared ? n_cleared : n_loaded);
+            if (stats && (n_cleared + n_loaded) % 100 == 0) std::fprintf(stderr, "[gshw] images filled by their first shape %llu, loaded %llu\n", static_cast<unsigned long long>(n_cleared), static_cast<unsigned long long>(n_loaded));
+        }
         load = push_params({b.fbp, b.fbw, b.fpsm, b.zbp, b.zpsm, static_cast<std::uint32_t>(lx0) | (static_cast<std::uint32_t>(ly0) << 16),
                             static_cast<std::uint32_t>(lx1) | (static_cast<std::uint32_t>(ly1) << 16), z_max(b.zpsm), fbmsk, 0u});
         Command fill{kRaster, static_cast<std::uint32_t>(lx1 - lx0 + 8) / 8, static_cast<std::uint32_t>(ly1 - ly0 + 8) / 8, load};
         fill.hw = 1;
         fill.slot = static_cast<std::uint32_t>(slot);
-        if (!depth_only) g_commands.push_back(fill);
+        if (!depth_only && !cleared) g_commands.push_back(fill);
         h.valid = true;
         h.zloaded = need_z;
         h.masked = false;
@@ -3641,7 +3718,7 @@ void hw_emit(const Batch &b, std::uint32_t prim_offset, std::uint32_t setup_offs
         h.ry1 = ly1;
     }
     // word 4: the 16-bit depth image's rounding made a truncation like the GS's (hw_vs)
-    HwPass pass{load, push_params({prim_offset, setup_offset, kHwSize, kHwSize, hw_zslot(slot, b.zpsm) >= static_cast<std::uint32_t>(kHwSlots) ? 1u : 0u}), !inside && need_z, x0, y0, x1, y1, h.rx0, h.ry0, h.rx1, h.ry1, {}};
+    HwPass pass{load, push_params({prim_offset, setup_offset, kHwSize, kHwSize, hw_zslot(slot, b.zpsm) >= static_cast<std::uint32_t>(kHwSlots) ? 1u : 0u}), !inside && need_z && !cleared, x0, y0, x1, y1, h.rx0, h.ry0, h.rx1, h.ry1, {}};
     g_hw_shape_params.push_back(pass.draw_param);  // prim_offset counts in g_shapes (flush_batch): place_shapes adds the arena's size
     // Each shape's pipeline key and blend constant: a change of either between neighbours starts a new draw.
     static thread_local std::vector<std::uint32_t> keys, fixes;
@@ -3692,7 +3769,12 @@ void hw_emit(const Batch &b, std::uint32_t prim_offset, std::uint32_t setup_offs
         const bool alpha_kept = b.fpsm == 1u || (s[4] & 0xFF000000u) == 0xFF000000u;
         const bool fail_noop = afail == 1u && fail_alpha_0 && keeps_frame && alpha_kept;
         // bits 16-17 = 3: the passing pixels only, with the decoded texture (the failing ones change nothing, or are dropped as before)
-        if ((split && fail_noop) || (decoded && g_dual_source && can_discard)) variant = (decoded ? 3u : 1u) | (3u << 3);
+        // An alpha test that no pixel passes (ATST NEVER) is how a game writes part of a pixel: every pixel takes the failure, so one draw
+        // without a discard does it, with the channels and the depth the failure keeps (key bit 20, hw_pipeline). SmackDown Here Comes the
+        // Pain draws its loading screens as RGB_ONLY over memory whose top byte already holds the match's fonts.
+        const std::uint32_t textured = !(s[0] & 2u) ? 2u : !(dec_generic & 1u) && g_arena.data()[setup_offset + static_cast<std::size_t>(rec[0]) * kSetupWords + 24] != 0xFFFFFFFFu ? 3u : 0u;
+        if (tested && atst == 0u && afail != 0u) variant = textured | (afail << 5) | (1u << 7);
+        else if ((split && fail_noop) || (decoded && g_dual_source && can_discard)) variant = (decoded ? 3u : 1u) | (3u << 3);
         else if (split) variant = (decoded ? 3u : 1u) | (1u << 3) | (afail << 5);
         else if (can_discard) variant = 1u;
         else if (!(s[0] & 2u)) variant = 2u;
@@ -3702,8 +3784,51 @@ void hw_emit(const Batch &b, std::uint32_t prim_offset, std::uint32_t setup_offs
         fixes[i] = (s[0] & 8u) && ((s[7] >> 16) & 3u) == 2u ? s[9] : 0u;
         memo[rec[0]] = keys[i] | static_cast<std::uint64_t>(fixes[i]) << 32;
     }
-    if (const std::uint32_t *order = hw_group_shapes(heads, keys.data(), fixes.data(), prims))
+    // A shadow drawn so that no pixel gets darker twice: a sprite over the picture sets the alpha to 0 and leaves the colour, then the
+    // pieces, which overlap, darken it with the destination alpha test (only where it is still below 128) and write 128. This path has no
+    // destination alpha test, and overlaps came out as dark patches. The same with what a blend can do: the pieces mark the alpha
+    // (key bit 21) with the share of the colour to take away, as often as they like, then the sprite, once more, takes that share
+    // from the box of the pieces (bit 22). PS2_GS_HW_SHADOW=0 draws them as before.
+    static const bool shadows = !(std::getenv("PS2_GS_HW_SHADOW") && std::getenv("PS2_GS_HW_SHADOW")[0] == '0');
+    std::uint32_t clears = ~0u;  // the sprite
+    int sx0 = 0, sy0 = 0, sx1 = 0, sy1 = 0;
+    for (std::uint32_t i = 0; shadows && i + 1 < prims && clears == ~0u; ++i) {
+        const auto record = [&](std::uint32_t k) { return b.prims.data() + static_cast<std::size_t>(k) * kPrimWords; };
+        const auto setup = [&](std::uint32_t k) { return b.setups.data() + static_cast<std::size_t>(record(k)[0]) * kSetupWords; };
+        const auto darkens = [&](const std::uint32_t *s) { return (s[0] & 10u) == 8u && ((s[7] >> 12) & 0xFFu) == 0xA9u && s[4] == 0u; };  // blended, not textured: frame * FIX
+        const std::uint32_t *const s = setup(i), *const d = setup(i + 1);
+        if (!darkens(d) || (d[0] & 0x1C0u) != 0x80u || d[9] >= 128u) continue;  // alpha test off, destination alpha test on: must be 0
+        if (!darkens(s) || (s[0] & 0x280u) || s[9] != 128u || (record(i)[1] & kKindMask) != 1u || record(i)[13] >> 24) continue;
+        const std::uint32_t *const cover = record(i);
+        const std::uint32_t mark = (keys[i + 1] & 15u) | (2u << 13) | (1u << 21);
+        std::uint32_t end = i + 1;
+        for (; end < prims; ++end) {
+            const std::uint32_t *const r = record(end), *const t = setup(end);
+            if (r[0] != record(i + 1)[0] && (!darkens(t) || (t[0] & 0x1C0u) != 0x80u || t[9] != d[9] || (keys[end] & 15u) != (keys[i + 1] & 15u))) break;
+            if ((r[1] & kKindMask) != 0u || r[12] >> 24 != 128u || r[13] >> 24 != 128u || r[14] >> 24 != 128u) break;
+            const int rx0 = static_cast<int>(r[2] & 0xFFFFu), ry0 = static_cast<int>(r[2] >> 16), rx1 = static_cast<int>(r[3] & 0xFFFFu), ry1 = static_cast<int>(r[3] >> 16);
+            if (rx0 < static_cast<int>(cover[2] & 0xFFFFu) || ry0 < static_cast<int>(cover[2] >> 16) || rx1 > static_cast<int>(cover[3] & 0xFFFFu) || ry1 > static_cast<int>(cover[3] >> 16)) break;
+            if (end == i + 1) sx0 = rx0, sy0 = ry0, sx1 = rx1, sy1 = ry1;
+            sx0 = std::min(sx0, rx0);
+            sy0 = std::min(sy0, ry0);
+            sx1 = std::max(sx1, rx1);
+            sy1 = std::max(sy1, ry1);
+        }
+        if (end == i + 1) continue;
+        clears = i;
+        for (std::uint32_t k = i + 1; k < end; ++k) {
+            keys[k] = mark;
+            fixes[k] = d[9];
+        }
+    }
+    if (const std::uint32_t *order = hw_group_shapes(heads, keys.data(), fixes.data(), prims)) {
         g_param_records[pass.draw_param][5] = arena_append(order, static_cast<std::size_t>(prims) * 4);
+        if (clears != ~0u) clears = static_cast<std::uint32_t>(std::find(order, order + prims, clears) - order);
+    }
+    const auto end_run = [&] {  // the shadow's pieces are all marked: take their share
+        if (pass.runs.empty() || !(pass.runs.back().key >> 21 & 1u)) return;
+        pass.runs.push_back({(2u << 13) | (1u << 22), pass.runs.back().fix, clears, 1, pass.draw_param, std::max(x0, sx0 - 1), std::max(y0, sy0 - 1), std::min(x1, sx1 + 1), std::min(y1, sy1 + 1)});
+    };
     for (std::uint32_t i = 0; i < prims; ++i) {
         if (!pass.runs.empty() && pass.runs.back().key == keys[i] && pass.runs.back().fix == fixes[i]) ++pass.runs.back().count;
         else {
@@ -3713,9 +3838,11 @@ void hw_emit(const Batch &b, std::uint32_t prim_offset, std::uint32_t setup_offs
                 fail.key = (fail.key & ~(3u << 16)) | (2u << 16);
                 pass.runs.push_back(fail);
             }
+            end_run();
             pass.runs.push_back({keys[i], fixes[i], i, 1, pass.draw_param, x0, y0, x1, y1});
         }
     }
+    end_run();
     g_prims_all += prims;
     for (const HwRun &r : pass.runs) {
         ++g_runs_all;
@@ -4226,6 +4353,8 @@ std::uint64_t queue_upload(const std::uint8_t *bytes, std::size_t size, std::uin
     op.y1 = im.dsay + last;
     op.image = im.id;
     const Range pal_range_of_upload = op.range;
+    if (hw_watched(op.range, op.planes))
+        std::fprintf(stderr, "[watch] f%llu upload to %X psm %X at %u,%u px %u\n", static_cast<unsigned long long>(frame_count()), im.dbp, im.dpsm, im.dsax, im.dsay, pixels);
     queue_pre(op);
     const bool upload_changed = g_dec_on ? id_upload(op.rec, source ? mix64(g_cache_uid, 0xCAC4Eull) : n < kCacheMinBytes ? bytes_id(bytes, n) : fresh_id()) : true;  // after queue_pre, as hwcache below
     // An upload that leaves every block it writes as it was (id_upload: each one written whole, not drawn into since, and holding the same
@@ -4311,6 +4440,7 @@ void on_error(WGPUDevice const *, WGPUErrorType type, WGPUStringView message, vo
 }
 
 void pump() {
+    if (native()) return;  // nothing there is waited for by a callback
 #ifdef __EMSCRIPTEN__
     browser_yield();
     wgpuInstanceProcessEvents(g_instance);
@@ -4334,12 +4464,12 @@ namespace post {
 // the poll; then present()'s present and releases).
 void run(Job &j) {
     const auto from = std::chrono::steady_clock::now();
-    if (j.blit) wgpuQueueWriteBuffer(g_queue, g_blit_params, 0, j.blit_words, sizeof j.blit_words);
+    if (j.blit) queue_write(g_queue, g_blit_params, 0, j.blit_words, sizeof j.blit_words);
     j.blit = false;
     if (j.writes) {
-        wgpuQueueWriteBuffer(g_queue, j.data, 0, j.arena.data(), j.arena.size() * 4);
-        if (j.shape_words) wgpuQueueWriteBuffer(g_queue, j.data, j.arena.size() * 4, j.shapes.data(), j.shape_words * 4);
-        wgpuQueueWriteBuffer(g_queue, j.params, 0, j.records.data(), j.records.size() * kParamStride);
+        queue_write(g_queue, j.data, 0, j.arena.data(), j.arena.size() * 4);
+        if (j.shape_words) queue_write(g_queue, j.data, j.arena.size() * 4, j.shapes.data(), j.shape_words * 4);
+        queue_write(g_queue, j.params, 0, j.records.data(), j.records.size() * kParamStride);
     }
     WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(j.enc, nullptr);
     wgpuQueueSubmit(g_queue, 1, &cmd);
@@ -4430,13 +4560,49 @@ bool wt::post_totals(std::uint64_t &ns, std::uint64_t &jobs) {
 }
 
 WGPUBuffer make_buffer(std::uint64_t size, WGPUBufferUsage usage) {
+#ifdef PS2_DEKO3D_RENDER
+    if (native()) return nat::buffer(size, usage & WGPUBufferUsage_MapRead ? nat::Use::read : nat::Use::plain);
+#endif
     WGPUBufferDescriptor d = WGPU_BUFFER_DESCRIPTOR_INIT;
     d.size = size;
     d.usage = usage;
     return wgpuDeviceCreateBuffer(g_device, &d);
 }
 
+// One that is written whole before every submit (the arena, the parameter records)
+WGPUBuffer make_frame_buffer(std::uint64_t size, WGPUBufferUsage usage) {
+#ifdef PS2_DEKO3D_RENDER
+    if (native()) return nat::buffer(size, nat::Use::stream);
+#endif
+    return make_buffer(size, usage);
+}
+
+// A copy between buffers in a submission of its own.
+void copy_now(WGPUBuffer from, std::uint64_t from_offset, WGPUBuffer to, std::uint64_t to_offset, std::uint64_t bytes) {
+#ifdef PS2_DEKO3D_RENDER
+    if (native()) {
+        if (!deko::frame::begin()) return;
+        deko::frame::copy(from, from_offset, to, to_offset, static_cast<std::uint32_t>(bytes));
+        deko::frame::send();
+        return;
+    }
+#endif
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g_device, nullptr);
+    wgpuCommandEncoderCopyBufferToBuffer(enc, from, from_offset, to, to_offset, bytes);
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, nullptr);
+    wgpuQueueSubmit(g_queue, 1, &cmd);
+    wgpuCommandBufferRelease(cmd);
+    wgpuCommandEncoderRelease(enc);
+}
+
 WGPUBindGroup make_group(WGPUBuffer params, WGPUBuffer data) {
+#ifdef PS2_DEKO3D_RENDER
+    if (native()) {
+        using nat::Kind;
+        return nat::bindings({{0, Kind::storage, g_vram}, {1, Kind::storage, g_tables}, {2, Kind::uniform_moving, params, kParamStride}, {3, Kind::storage, data}, {4, Kind::storage, g_clut},
+                              {5, Kind::storage, g_scratch}, {6, Kind::storage, g_cache}, {7, Kind::storage, g_decoded}});
+    }
+#endif
     WGPUBindGroupEntry e[8] = {};
     WGPUBuffer buffers[8] = {g_vram, g_tables, params, data, g_clut, g_scratch, g_cache, g_decoded};
     for (int i = 0; i < 8; ++i) {
@@ -4453,6 +4619,13 @@ WGPUBindGroup make_group(WGPUBuffer params, WGPUBuffer data) {
 }
 
 WGPUBindGroup make_hw_draw_group() {
+#ifdef PS2_DEKO3D_RENDER
+    if (native()) {
+        using nat::Kind;
+        return nat::bindings({{1, Kind::storage, g_tables}, {2, Kind::uniform_moving, g_params, kParamStride}, {3, Kind::storage, g_data}, {4, Kind::storage, g_clut}, {5, Kind::storage, g_vram},
+                              {6, Kind::storage, g_decoded}});
+    }
+#endif
     WGPUBindGroupEntry e[6] = {};
     WGPUBuffer buffers[6] = {g_tables, g_params, g_data, g_clut, g_vram, g_decoded};
     const std::uint32_t bindings[6] = {1, 2, 3, 4, 5, 6};
@@ -4470,6 +4643,12 @@ WGPUBindGroup make_hw_draw_group() {
 }
 
 WGPUBindGroup make_hw_group() {
+#ifdef PS2_DEKO3D_RENDER
+    if (native()) {
+        using nat::Kind;
+        return nat::bindings({{0, Kind::storage, g_vram}, {1, Kind::storage, g_tables}, {2, Kind::uniform_moving, g_params, kParamStride}, {3, Kind::storage, g_data}, {4, Kind::storage, g_clut}});
+    }
+#endif
     WGPUBindGroupEntry e[5] = {};
     WGPUBuffer buffers[5] = {g_vram, g_tables, g_params, g_data, g_clut};
     for (int i = 0; i < 5; ++i) {
@@ -4486,12 +4665,12 @@ WGPUBindGroup make_hw_group() {
 }
 
 void rebuild_group() {
-    if (g_group) wgpuBindGroupRelease(g_group);
+    if (g_group) drop(g_group);
     g_group = make_group(g_params, g_data);
     if (g_hw) {
-        if (g_hw_group0) wgpuBindGroupRelease(g_hw_group0);
+        if (g_hw_group0) drop(g_hw_group0);
         g_hw_group0 = make_hw_group();
-        if (g_hw_group_draw) wgpuBindGroupRelease(g_hw_group_draw);
+        if (g_hw_group_draw) drop(g_hw_group_draw);
         g_hw_group_draw = make_hw_draw_group();
     }
 }
@@ -4508,6 +4687,18 @@ void place_shapes() {
 
 // One write each: the arena, and the shape records right after it, from where draw() put them.
 void upload_data() {
+#ifdef PS2_DEKO3D_RENDER
+    if (native()) {  // straight into the memory the GPU reads, in the block it is not reading
+        wt::Scope s(wt::kWrite);
+        if (wt::g_on) wt::g_bytes += (g_arena.size() + g_shapes.begin) * 4 + g_param_records.size() * kParamStride;
+        nat::stream_next(g_data);
+        nat::stream(g_data, 0, g_arena.data(), g_arena.size() * 4);
+        if (g_shapes.begin) nat::stream(g_data, g_arena.size() * 4, g_shapes.words.data(), g_shapes.begin * 4);
+        nat::stream_next(g_params);
+        nat::stream(g_params, 0, g_param_records.data(), g_param_records.size() * kParamStride);
+        return;
+    }
+#endif
     wt::write(g_queue, g_data, 0, g_arena.data(), g_arena.size() * 4);
     if (g_shapes.begin) wt::write(g_queue, g_data, g_arena.size() * 4, g_shapes.words.data(), g_shapes.begin * 4);
 }
@@ -4516,19 +4707,30 @@ void ensure_capacity() {
     bool changed = false;
     const std::uint64_t data_bytes = std::max<std::uint64_t>((g_arena.size() + g_shapes.begin) * 4, 16);
     if (data_bytes > g_data_size) {
-        if (g_data) wgpuBufferRelease(g_data);
+        if (g_data) drop(g_data);
         g_data_size = std::max<std::uint64_t>(g_data_size * 2, (data_bytes + (4u << 20) - 1) & ~((4ull << 20) - 1));
-        g_data = make_buffer(g_data_size, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
+        g_data = make_frame_buffer(g_data_size, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
         changed = true;
     }
     const std::uint64_t param_bytes = std::max<std::uint64_t>(g_param_records.size(), 1) * kParamStride;
     if (param_bytes > g_params_size) {
-        if (g_params) wgpuBufferRelease(g_params);
+        if (g_params) drop(g_params);
         g_params_size = std::max<std::uint64_t>(g_params_size * 2, std::max<std::uint64_t>(param_bytes, 64 * 1024));
-        g_params = make_buffer(g_params_size, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst);
+        g_params = make_frame_buffer(g_params_size, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst);
         changed = true;
     }
     if (changed || !g_group) rebuild_group();
+}
+
+// Where the picture goes on the window
+struct PictureBox {
+    float x, y, width, height;
+};
+PictureBox picture_box() {
+    const float w = static_cast<float>(g_surface_width), h = static_cast<float>(g_surface_height);
+    const float aspect = g_options.widescreen ? 16.0f / 9.0f : 4.0f / 3.0f;
+    const float vw = std::min(w, h * aspect), vh = vw / aspect;
+    return {(w - vw) * 0.5f, (h - vh) * 0.5f, vw, vh};
 }
 
 // The picture onto the window's texture: the blit (blit.wgsl) and the overlay panel, one render pass. With `pipeline` (PS2_BLIT_CHECK)
@@ -4544,10 +4746,8 @@ void encode_present(WGPUCommandEncoder enc, WGPUTextureView view, const WGPUPass
     rd.colorAttachments = &color;
     rd.timestampWrites = timestamps;
     WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rd);
-    const float w = static_cast<float>(g_surface_width), h = static_cast<float>(g_surface_height);
-    const float aspect = g_options.widescreen ? 16.0f / 9.0f : 4.0f / 3.0f;
-    const float vw = std::min(w, h * aspect), vh = vw / aspect;
-    wgpuRenderPassEncoderSetViewport(rp, (w - vw) * 0.5f, (h - vh) * 0.5f, vw, vh, 0.0f, 1.0f);
+    const PictureBox box = picture_box();
+    wgpuRenderPassEncoderSetViewport(rp, box.x, box.y, box.width, box.height, 0.0f, 1.0f);
     wgpuRenderPassEncoderSetPipeline(rp, pipeline ? pipeline : g_blit);
     wgpuRenderPassEncoderSetBindGroup(rp, 0, g_blit_group, 0, nullptr);
     wgpuRenderPassEncoderDraw(rp, 3, 1, 0, 0);
@@ -4623,7 +4823,7 @@ void blit_check() {
                      static_cast<unsigned long long>(hash), post::g_blit[7]);
     }
     wgpuBufferUnmap(read);
-    wgpuBufferRelease(read);
+    drop(read);
     wgpuTextureRelease(tex[0]);
     wgpuTextureRelease(tex[1]);
 }
@@ -4762,6 +4962,122 @@ void hw_merge_passes() {
     g_commands.swap(out);
 }
 
+// The copies of graphics memory that nobody waits for (gpu.hpp, probe).
+struct Probe {
+    enum State { kFree, kRecorded, kSubmitted, kMapping, kReady } state = kFree;
+    WGPUBuffer buffer = nullptr;
+    std::uint32_t capacity = 0, offset = 0, bytes = 0, frame = 0;
+    const std::uint8_t *mapped = nullptr;  // kReady
+};
+Probe g_probes[4];
+std::mutex g_probe_lock;  // held to read or change a ready one: probe_read runs on the emulation thread
+
+void probe_free(Probe &p) {
+    if (p.mapped && !native()) wgpuBufferUnmap(p.buffer);
+    p.mapped = nullptr;
+    p.state = Probe::kFree;
+}
+
+// After a submission: the ones it carries are under way, those of the submission before it are over (deko3d has one in flight; elsewhere
+// the map callback says when).
+void probes_submitted() {
+#ifdef PS2_DEKO3D_RENDER
+    if (native()) {
+        std::lock_guard lock(g_probe_lock);
+        for (Probe &p : g_probes) {
+            if (p.state == Probe::kSubmitted) {
+                p.mapped = nat::peek(p.buffer);
+                p.state = p.mapped ? Probe::kReady : Probe::kFree;
+                for (Probe &old : g_probes)  // one ready copy is enough: the newest
+                    if (p.mapped && &old != &p && old.state == Probe::kReady) probe_free(old);
+            } else if (p.state == Probe::kRecorded) p.state = Probe::kSubmitted;
+        }
+        return;
+    }
+#endif
+    bool mapping = false;
+    for (Probe &p : g_probes) {
+        if (p.state == Probe::kSubmitted) {
+            p.state = Probe::kMapping;
+            WGPUBufferMapCallbackInfo cb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
+            cb.mode = WGPUCallbackMode_AllowProcessEvents;
+            cb.callback = [](WGPUMapAsyncStatus status, WGPUStringView, void *probe, void *) {
+                Probe &p = *static_cast<Probe *>(probe);
+                std::lock_guard lock(g_probe_lock);
+                if (status == WGPUMapAsyncStatus_Success) p.mapped = static_cast<const std::uint8_t *>(wgpuBufferGetConstMappedRange(p.buffer, 0, p.bytes));
+                p.state = p.mapped ? Probe::kReady : Probe::kFree;
+                for (Probe &old : g_probes)  // one ready copy is enough: the newest
+                    if (p.mapped && &old != &p && old.state == Probe::kReady) probe_free(old);
+            };
+            cb.userdata1 = &p;
+            wgpuBufferMapAsync(p.buffer, WGPUMapMode_Read, 0, p.bytes, cb);
+        } else if (p.state == Probe::kRecorded) p.state = Probe::kSubmitted;
+        mapping |= p.state == Probe::kMapping;
+    }
+#ifndef __EMSCRIPTEN__
+    if (mapping && g_device) wgpuDevicePoll(g_device, false, nullptr);
+#endif
+}
+
+#ifdef PS2_DEKO3D_RENDER
+bool g_to_screen = false;  // the submit under way ends with the picture on the acquired back buffer
+
+// PS2_GPU_SKIP=raster,snapshot: leave these kinds of work out (the picture is wrong; only to see what they cost)
+unsigned skipped_work() {
+    static const unsigned skip = [] {
+        unsigned mask = 0;
+        const std::string list = os::env("PS2_GPU_SKIP");
+        for (int k = 0; k < kPipelines && !list.empty(); ++k)
+            if (list.find(kEntryPoints[k]) != std::string::npos) mask |= 1u << k;
+        return mask;
+    }();
+    return skip;
+}
+
+// The Switch: the frame's list, once, straight into deko3d's command buffer (deko/deko_frame.hpp), and on to the GPU. The same work in the
+// same order as the loop in submit(), which stays for the other systems.
+void submit_native() {
+    namespace fr = deko::frame;
+    upload_data();
+    hw_merge_passes();
+    ++g_submits;
+    ++g_total_passes;
+    if (wt::g_on) ++wt::g_submits;
+    if (!fr::begin()) return;
+    const unsigned skip = skipped_work();
+    for (const Command &c : g_commands) {
+        const std::uint32_t offset = c.param * kParamStride;
+        if (!c.hw) {
+            ++g_dispatches[c.pipeline];
+            if (skip & (1u << c.pipeline)) continue;
+            fr::compute(pipeline_of(c), &g_group, 1, offset, c.x, c.y);
+        } else if (c.hw == 5) {
+            const Probe &p = g_probes[c.param];
+            fr::copy(g_vram, p.offset, p.buffer, 0, p.bytes);
+        } else if (c.hw != 3) {  // fill the colour image, or write the colour or the depth image back
+            const HwSurface &t = g_hw_surface[c.slot];
+            const WGPUBindGroup groups[2] = {g_hw_group0, c.hw == 1 ? t.group1 : t.group2};
+            fr::compute(c.hw == 1 ? g_hw_load : c.hw == 2 ? g_hw_back : g_hw_back_depth, groups, 2, offset, c.x, c.y);
+        } else {
+            const HwPass &hp = g_hw_passes[c.param];
+            const bool d16 = hp.slot >= static_cast<std::uint32_t>(kHwSlots);
+            fr::targets(g_hw_surface[hp.slot].color_view, g_hw_surface[hp.slot].depth_view);
+            if (hp.load_depth) fr::draw(g_hw_load_depth[d16], g_hw_group_draw, hp.load_param * kParamStride, {hp.lx0, hp.ly0, hp.lx1, hp.ly1}, 0.0f, 3, 0);
+            for (const HwRun &run : hp.runs)
+                fr::draw(hw_pipeline(run.key | (d16 ? 1u << 15 : 0u)), g_hw_group_draw, run.draw_param * kParamStride, {run.x0, run.y0, run.x1, run.y1}, static_cast<float>(hw_blend_constant(run)),
+                         run.count * 6, run.first * 6);
+            fr::targets_done();
+        }
+    }
+    if (g_to_screen) {
+        const PictureBox box = picture_box();
+        fr::screen(g_surface, g_blit, g_blit_group, box.x, box.y, box.width, box.height);
+    }
+    fr::send();
+    if (g_hw) probes_submitted();
+}
+#endif
+
 // Browsers copy writes above about 1 MiB through a slower path, so large uploads go in pieces.
 void submit(WGPUTextureView present_view = nullptr) {
     const auto submit_from = g_emit.on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -4771,7 +5087,12 @@ void submit(WGPUTextureView present_view = nullptr) {
         wt::write(g_queue, g_blit_params, 0, post::g_blit, sizeof post::g_blit);
         post::g_blit_pending = false;
     };
-    if (g_commands.empty() && !present_view
+#ifdef PS2_DEKO3D_RENDER
+    const bool to_screen = present_view || g_to_screen;
+#else
+    const bool to_screen = present_view != nullptr;
+#endif
+    if (g_commands.empty() && !to_screen
         && !(g_live && hw::live_pending())
         ) {
         write_blit();
@@ -4788,6 +5109,9 @@ void submit(WGPUTextureView present_view = nullptr) {
         return;
     }
     ensure_capacity();
+#ifdef PS2_DEKO_MOCK
+    mock_frame_data(static_cast<std::uint32_t>((g_arena.size() + g_shapes.begin) * 4), g_data_size, g_params_size);
+#endif
     const bool card_work = g_live && hw::live_pending();
     if (card_work) hw::live_prepare();
     if (ps2::hitch::on()) {
@@ -4798,6 +5122,13 @@ void submit(WGPUTextureView present_view = nullptr) {
         g_hitch_now.arena_bytes += (g_arena.size() + g_shapes.begin) * 4;
         ++g_hitch_now.submits;
     }
+#ifdef PS2_DEKO3D_RENDER
+    if (native()) {
+        write_blit();
+        post::g_presented_async = false;
+        submit_native();
+    } else {
+#endif
     // the submit thread takes the writes, finish, submit and present (post above); a present only with its surface texture (present())
     const bool async = post::enabled() && !g_live && !g_hw && !hwcache::g_on && !ps2::hitch::on() && !g_bench.configured && !hw::g_memlog
         && (!present_view || post::g_present_texture);
@@ -4874,9 +5205,16 @@ void submit(WGPUTextureView present_view = nullptr) {
                 wgpuComputePassEncoderDispatchWorkgroups(pass, c.x, c.y, 1);
                 continue;
             }
-            // a render pass between two compute passes
+            // a render pass (or a probe's copies) between two compute passes
             wgpuComputePassEncoderEnd(pass);
             wgpuComputePassEncoderRelease(pass);
+            if (c.hw == 5) {
+                const Probe &p = g_probes[c.param];
+                wgpuCommandEncoderCopyBufferToBuffer(enc, g_vram, p.offset, p.buffer, 0, p.bytes);
+                WGPUComputePassDescriptor after = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
+                pass = wgpuCommandEncoderBeginComputePass(enc, &after);
+                continue;
+            }
             const HwPass &hp = g_hw_passes[c.param];
             WGPURenderPassColorAttachment color = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
             color.view = g_hw_surface[hp.slot].color_view;
@@ -4940,7 +5278,7 @@ void submit(WGPUTextureView present_view = nullptr) {
                     scissor[3] = run.y1;
                 }
                 wgpuRenderPassEncoderSetPipeline(rp, pipeline);
-                const double fix = static_cast<double>(run.fix) / 128.0;
+                const double fix = hw_blend_constant(run);
                 const WGPUColor constant{fix, fix, fix, fix};
                 wgpuRenderPassEncoderSetBlendConstant(rp, &constant);
                 wgpuRenderPassEncoderDraw(rp, run.count * 6, 1, run.first * 6, 0);
@@ -5034,6 +5372,7 @@ void submit(WGPUTextureView present_view = nullptr) {
     }
     if (wt::g_on) --wt::g_calls[wt::kSubmit];
     if (g_live) hw::live_submitted();
+    if (g_hw) probes_submitted();
     hw::memlog_tick(g_instance, g_queue, frame_count());  // PS2_GPU_HW_MEMLOG=<n>
     if (measure) {
         wt::Scope s(wt::kCopy);
@@ -5052,6 +5391,9 @@ void submit(WGPUTextureView present_view = nullptr) {
 #endif
     }
     }
+#ifdef PS2_DEKO3D_RENDER
+    }
+#endif
     g_commands.clear();
     g_hw_passes.clear();
     g_command_info.clear();
@@ -5085,12 +5427,14 @@ void read_back(WGPUBuffer source, std::uint64_t bytes, void *out, std::uint64_t 
     post::drain();
     const bool diagnose = readback_log_enabled();
     const auto started = diagnose ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g_device, nullptr);
-    wgpuCommandEncoderCopyBufferToBuffer(enc, source, offset, g_readback, 0, bytes);
-    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, nullptr);
-    wgpuQueueSubmit(g_queue, 1, &cmd);
-    wgpuCommandBufferRelease(cmd);
-    wgpuCommandEncoderRelease(enc);
+    copy_now(source, offset, g_readback, 0, bytes);
+#ifdef PS2_DEKO3D_RENDER
+    if (native()) {
+        wt::Scope s(wt::kWait);
+        std::memcpy(out, nat::read(g_readback), bytes);
+        return;
+    }
+#endif
     bool done = false;
     WGPUBufferMapCallbackInfo cb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
     cb.mode = WGPUCallbackMode_AllowProcessEvents;
@@ -5116,6 +5460,9 @@ void read_back(WGPUBuffer source, std::uint64_t bytes, void *out, std::uint64_t 
 
 void wait_gpu() {
     post::drain();
+#ifdef PS2_DEKO3D_RENDER
+    if (native()) return nat::wait();
+#endif
     bool done = false;
     WGPUQueueWorkDoneCallbackInfo cb = WGPU_QUEUE_WORK_DONE_CALLBACK_INFO_INIT;
     cb.mode = WGPUCallbackMode_AllowProcessEvents;
@@ -5306,7 +5653,7 @@ void bench_classes(const std::vector<BenchBuffers> &bufs, unsigned reps) {
         return t.front();
     };
     const auto upload = [&](std::size_t i, const std::vector<std::uint32_t> &arena) {
-        if (!arena.empty()) wgpuQueueWriteBuffer(g_queue, bufs[i].data, 0, arena.data(), arena.size() * 4);
+        if (!arena.empty()) queue_write(g_queue, bufs[i].data, 0, arena.data(), arena.size() * 4);
     };
     const auto hide = [&](std::vector<std::vector<std::uint32_t>> &copies, std::size_t i, const std::vector<std::uint32_t> &offsets) {
         for (std::uint32_t at : offsets) copies[i][at + 2] = 0x7FFF7FFFu, copies[i][at + 3] = 0;  // the box test of the drawing program fails everywhere
@@ -5386,7 +5733,7 @@ void bench_run() {
     if (g_bench.subs.empty()) {
         std::fprintf(stderr, "[bench] no chip work in that frame\n");
         if (hw::enabled() && hw::diff_enabled()) {  // arm for the next frame
-            if (g_bench.vram_copy) wgpuBufferRelease(g_bench.vram_copy);
+            if (g_bench.vram_copy) drop(g_bench.vram_copy);
             g_bench.vram_copy = nullptr;
             g_bench.done = false;
             g_bench.vblank = g_vblanks + 2;
@@ -5401,8 +5748,8 @@ void bench_run() {
         BenchBuffers b;
         b.params = make_buffer(std::max<std::uint64_t>(sub.params.size() * 4, kParamStride), WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst);
         b.data = make_buffer(std::max<std::uint64_t>(sub.arena.size() * 4, 16), WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
-        if (!sub.params.empty()) wgpuQueueWriteBuffer(g_queue, b.params, 0, sub.params.data(), sub.params.size() * 4);
-        if (!sub.arena.empty()) wgpuQueueWriteBuffer(g_queue, b.data, 0, sub.arena.data(), sub.arena.size() * 4);
+        if (!sub.params.empty()) queue_write(g_queue, b.params, 0, sub.params.data(), sub.params.size() * 4);
+        if (!sub.arena.empty()) queue_write(g_queue, b.data, 0, sub.arena.data(), sub.arena.size() * 4);
         b.group = make_group(b.params, b.data);
         bufs.push_back(b);
         total_commands += sub.commands.size();
@@ -5415,11 +5762,11 @@ void bench_run() {
         read_back(g_vram, painter.size() * 4, painter.data());
         bench_card(painter, bufs, 1, nullptr);
         for (BenchBuffers &b : bufs) {
-            wgpuBindGroupRelease(b.group);
-            wgpuBufferRelease(b.params);
-            wgpuBufferRelease(b.data);
+            drop(b.group);
+            drop(b.params);
+            drop(b.data);
         }
-        wgpuBufferRelease(g_bench.vram_copy);
+        drop(g_bench.vram_copy);
         g_bench.vram_copy = nullptr;
         g_bench.done = false;
         g_bench.vblank = g_vblanks + 2;
@@ -5474,7 +5821,7 @@ void bench_run() {
         micro.params = make_buffer(kParamStride, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst);
         micro.data = make_buffer(16, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
         const std::uint32_t record[kParamStride / 4] = {0, 64};
-        wgpuQueueWriteBuffer(g_queue, micro.params, 0, record, sizeof record);
+        queue_write(g_queue, micro.params, 0, record, sizeof record);
         micro.group = make_group(micro.params, micro.data);
         const Command tiny{kSnapshot, 1, 1, 0};
         double best = 1e30;
@@ -5514,9 +5861,9 @@ void bench_run() {
                                  b.atest, b.bilinear, b.fog, b.date, b.fpsm, b.tpsm, b.setups, b.area, b.bbox);
                 }
             }
-        wgpuBindGroupRelease(micro.group);
-        wgpuBufferRelease(micro.params);
-        wgpuBufferRelease(micro.data);
+        drop(micro.group);
+        drop(micro.params);
+        drop(micro.data);
     }
     // the memory after one more copy of the frame: a fingerprint to compare builds (and the whole memory in a file if asked for)
     bench_time(bufs, 0, 1, true);
@@ -5535,9 +5882,9 @@ void bench_run() {
         bench_card(vram, bufs, reps, bench_shot);
     }
     for (BenchBuffers &b : bufs) {
-        wgpuBindGroupRelease(b.group);
-        wgpuBufferRelease(b.params);
-        wgpuBufferRelease(b.data);
+        drop(b.group);
+        drop(b.params);
+        drop(b.data);
     }
 }
 
@@ -5961,6 +6308,14 @@ static const char *g_dx12_compiler = nullptr;  // "DXC" or "FXC" once Direct3D 1
 // back, so the next API can be tried. A software adapter (Direct3D's WARP) is only taken when software_ok: a real graphics chip on
 // another API is better.
 static bool open_backend([[maybe_unused]] std::uint32_t backends, const char *name, bool software_ok, [[maybe_unused]] const std::string &dxc_dll) {
+#ifdef PS2_DEKO3D_RENDER
+    if (native()) {
+        g_vendor_id = 0x10DE;  // the console's graphics chip is NVIDIA's
+        g_dual_source = true;
+        g_timestamps = false;  // PS2_DEKO_TIME=1 times the passes instead
+        return nat::open(g_device, g_queue);
+    }
+#endif
 #ifdef __EMSCRIPTEN__
     g_instance = wgpuCreateInstance(nullptr);
 #else
@@ -6136,7 +6491,7 @@ bool init(Mode m) {
                  "");
     else if (order.size() > 1) std::fprintf(stderr, "[gpu] graphics API: %s (%s could not be used, see above)\n", chosen->name, order[0].name);
     if (g_dx12_compiler) std::fprintf(stderr, "[gpu] Direct3D 12 shader compiler: %s (PS2_DX12_COMPILER=fxc|dxc picks)\n", g_dx12_compiler);
-    g_queue = wgpuDeviceGetQueue(g_device);
+    if (!native()) g_queue = wgpuDeviceGetQueue(g_device);
 
     if (const std::string spec = os::env("PS2_GPU_PROFILE"); !spec.empty()) {
         char path[512] = {};
@@ -6182,7 +6537,7 @@ bool init(Mode m) {
     g_swizzle = tables;
     if (!os::env("PS2_EXACT_SELFTEST").empty()) exact_selftest();
     g_tables = make_buffer(tables.size() * 4, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
-    wgpuQueueWriteBuffer(g_queue, g_tables, 0, tables.data(), tables.size() * 4);
+    queue_write(g_queue, g_tables, 0, tables.data(), tables.size() * 4);
     g_clut = make_buffer(static_cast<std::uint64_t>(kClutSlots) * kClutEntries * 4, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst);
     g_scratch = make_buffer((static_cast<std::uint64_t>(g_copy_words) + 2ull * g_field_words) * 4, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc);
     g_cache = make_buffer(static_cast<std::uint64_t>(kCacheWords) * 4, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
@@ -6210,6 +6565,7 @@ bool init(Mode m) {
         g_query_read = make_buffer(16, WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst);
     }
 
+    if (!native()) {  // the native renderer's bindings say themselves what they are (make_group)
     WGPUBindGroupLayoutEntry le[8] = {};
     const WGPUBufferBindingType types[8] = {WGPUBufferBindingType_Storage, WGPUBufferBindingType_ReadOnlyStorage, WGPUBufferBindingType_Uniform,
                                             WGPUBufferBindingType_ReadOnlyStorage, WGPUBufferBindingType_Storage, WGPUBufferBindingType_Storage,
@@ -6230,6 +6586,7 @@ bool init(Mode m) {
     pld.bindGroupLayoutCount = 1;
     pld.bindGroupLayouts = &g_layout;
     g_pipeline_layout = wgpuDeviceCreatePipelineLayout(g_device, &pld);
+    }
 
     if (!compile_pipelines()) return false;
     ensure_capacity();
@@ -6286,7 +6643,7 @@ static bool compile_pipelines() {
     const bool trusted = (shader_text.empty() || os::env("PS2_GS_SHADER_TRUSTED") == "1") &&
                          trusted_shader(g_vendor_id, is_windows, os::env("PS2_GPU_TRUSTED"), &trusted_why);
     if (trusted) std::fprintf(stderr, "[gpu] draw program without wgpu's run-time checks (%s)\n", trusted_why);
-    WGPUShaderModule module = trusted ? wgpuDeviceCreateShaderModuleTrusted(g_device, &md, WGPUShaderRuntimeChecks_None) : wgpuDeviceCreateShaderModule(g_device, &md);
+    WGPUShaderModule module = native() ? nullptr : trusted ? wgpuDeviceCreateShaderModuleTrusted(g_device, &md, WGPUShaderRuntimeChecks_None) : wgpuDeviceCreateShaderModule(g_device, &md);
 #endif
     // a shader loaded with PS2_GS_SHADER may lack the later constants; TILE, EXPLICIT_FMA, SHARP, EDGE_CLAMP and HAS_MIP are listed only when it declares them
     const bool has_tile = shader_text.empty() || shader_text.find("override TILE") != std::string::npos;
@@ -6314,6 +6671,9 @@ static bool compile_pipelines() {
     // `mip`: the draw program that reads mipmap levels (HAS_MIP in gs.wgsl); without it the program is the plain one. `strips`: the draw program for
     // lists per strip (STRIPS in gs.wgsl, PS2_GPU_STRIPS)
     auto make_pipeline = [=](int entry, bool mip, bool strips = false) {
+#ifdef PS2_DEKO3D_RENDER
+        if (native()) return nat::program(kEntryPoints[entry]);  // compiled before the build, with the constants below (scripts/wgsl_dksh.py)
+#endif
         WGPUComputePipelineDescriptor cd = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
         cd.layout = g_pipeline_layout;
         cd.compute.module = module;
@@ -6349,11 +6709,11 @@ static bool compile_pipelines() {
         delete g_raster_mip_thread;
         g_raster_mip_thread = nullptr;
     }
-    if (g_raster_mip) wgpuComputePipelineRelease(g_raster_mip);
-    if (g_raster_strips) wgpuComputePipelineRelease(g_raster_strips);
-    if (g_raster_strips_mip) wgpuComputePipelineRelease(g_raster_strips_mip);
+    if (g_raster_mip) drop(g_raster_mip);
+    if (g_raster_strips) drop(g_raster_strips);
+    if (g_raster_strips_mip) drop(g_raster_strips_mip);
     for (int i = 0; i < kPipelines; ++i) {
-        if (g_pipelines[i]) wgpuComputePipelineRelease(g_pipelines[i]);
+        if (g_pipelines[i]) drop(g_pipelines[i]);
         g_pipelines[i] = nullptr;
     }
     g_raster_mip = nullptr;
@@ -6362,7 +6722,7 @@ static bool compile_pipelines() {
     // the module is released by whoever finishes last: this function after the plain programs, the thread after its one
     auto users = std::make_shared<std::atomic<int>>(has_mip ? 2 : 1);
     const auto release_module = [users, module]() {
-        if (users->fetch_sub(1) == 1) wgpuShaderModuleRelease(module);
+        if (users->fetch_sub(1) == 1 && module) wgpuShaderModuleRelease(module);
     };
     const bool strips = g_strips || g_split;
     const auto build_mip = [make_pipeline, release_module, strips]() {
@@ -6404,7 +6764,42 @@ WGPUTextureFormat hw_depth_format(bool d16 = false) {
 }
 
 // The images, layouts and pipelines of the hardware path
+#ifdef PS2_DEKO3D_RENDER
+bool hw_init_native() {
+    using nat::Kind;
+    if (const char *n = std::getenv("PS2_GS_HW_SLOTS")) g_hw_slots = std::clamp(std::atoi(n), 1, kHwSlots);
+    const auto depth = [](bool d16) { return nat::image(kHwSize, kHwSize, hw_depth_format(d16), WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding); };
+    for (int i = 0; i < g_hw_slots; ++i) {
+        HwSurface &f = g_hw_surface[i];
+        f.color_view = nat::image(kHwSize, kHwSize, WGPUTextureFormat_RGBA8Unorm, WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_StorageBinding | WGPUTextureUsage_TextureBinding);
+        f.depth_view = depth(false);
+        if (!f.color_view || !f.depth_view) return false;
+        if (hw_zfmt_auto()) {
+            HwSurface &g = g_hw_surface[i + kHwSlots];
+            g.color_view = f.color_view;
+            g.depth_view = depth(true);
+            if (!g.depth_view) return false;
+        }
+    }
+    for (int j = 0; j < 2 * g_hw_slots; ++j) {
+        HwSurface &f = g_hw_surface[j < g_hw_slots ? j : j - g_hw_slots + kHwSlots];
+        if (!f.depth_view) continue;
+        f.group1 = nat::bindings({{0, Kind::image_written, nullptr, 0, f.color_view}});
+        f.group2 = nat::bindings({{0, Kind::image_read, nullptr, 0, f.color_view}, {1, Kind::image_read, nullptr, 0, f.depth_view}});
+    }
+    g_hw_load = nat::program("hw_load_color");
+    g_hw_back = nat::program("hw_writeback");
+    g_hw_back_depth = nat::program("hw_writeback_depth");
+    g_hw_load_depth[0] = hw_render_pipeline("hw_full_vs", "hw_load_depth", false, true, WGPUCompareFunction_Always, nullptr);
+    if (hw_zfmt_auto()) g_hw_load_depth[1] = hw_render_pipeline("hw_full_vs", "hw_load_depth", false, true, WGPUCompareFunction_Always, nullptr, 15u, true);
+    return hw_pipeline(0) != nullptr && hw_pipeline(1u << 13) != nullptr && hw_pipeline(2u << 13) != nullptr && hw_pipeline(3u << 13) != nullptr;
+}
+#endif
+
 bool hw_init() {
+#ifdef PS2_DEKO3D_RENDER
+    if (native()) return hw_init_native();
+#endif
     const auto texture = [](WGPUTextureFormat format, WGPUTextureUsage usage) {
         WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
         td.usage = usage;
@@ -6560,6 +6955,9 @@ bool hw_init() {
 }
 
 WGPURenderPipeline hw_render_pipeline(const char *vs, const char *fs, bool write_color, bool depth_write, WGPUCompareFunction compare, const WGPUBlendState *blend, std::uint32_t channels, bool d16) {
+#ifdef PS2_DEKO3D_RENDER
+        if (native()) return nat::program(nat::DrawProgram{vs, fs, true, depth_write, compare, blend, write_color ? channels & 15u : 0u});
+#endif
         WGPUDepthStencilState ds = WGPU_DEPTH_STENCIL_STATE_INIT;
         ds.format = hw_depth_format(d16);
         ds.depthWriteEnabled = depth_write ? WGPUOptionalBool_True : WGPUOptionalBool_False;
@@ -6567,6 +6965,14 @@ WGPURenderPipeline hw_render_pipeline(const char *vs, const char *fs, bool write
         WGPUColorTargetState target = WGPU_COLOR_TARGET_STATE_INIT;
         target.format = WGPUTextureFormat_RGBA8Unorm;
         target.writeMask = write_color ? static_cast<WGPUColorWriteMask>(channels & 15u) : WGPUColorWriteMask_None;  // R, G, B, A = 1, 2, 4, 8
+        // PS2_GS_HW_DEKO_ALPHA=1 (PC, testing): the alpha as libdeko3d's blend states make it without wgpu_deko.cpp's bind_blends
+        static const bool deko_alpha = std::getenv("PS2_GS_HW_DEKO_ALPHA") != nullptr;
+        WGPUBlendState as_deko;
+        if (blend && deko_alpha) {
+            as_deko = *blend;
+            as_deko.alpha.dstFactor = blend->color.dstFactor;
+            blend = &as_deko;
+        }
         target.blend = blend;
         WGPUFragmentState fragment = WGPU_FRAGMENT_STATE_INIT;
         fragment.module = g_hw_module;
@@ -6636,7 +7042,11 @@ WGPURenderPipeline hw_pipeline(std::uint32_t key) {
     std::uint32_t ztest = test ? (depth - 1) & 3u : 1u;
     const char *fs = g_dual_source ? kDualFs[variant] : (variant == 1u ? "hw_fs_single" : "hw_fs_single_opaque");
     const bool dec = variant == 3u;
-    if (split && split != 3u && !blend) {
+    if ((key >> 20) & 1u) {  // every pixel fails its alpha test: only what the failure keeps is written
+        if (afail == 3u) channels = 7u;
+        write_color = afail != 2u;
+        write_depth = write_depth && afail == 2u;
+    } else if (split && split != 3u && !blend) {
         const bool discards = (split == 1u) != (afail == 2u);
         fs = discards ? (dec ? "hw_fs_dec_pass" : "hw_fs_pass") : (dec ? "hw_fs_dec_opaque" : "hw_fs_opaque");
         if (split == 1u) {
@@ -6657,6 +7067,18 @@ WGPURenderPipeline hw_pipeline(std::uint32_t key) {
             write_depth = write_depth && afail == 2u;
         }
     }
+    if (key >> 21 & 3u) {  // a shadow in two steps (hw_emit): the pieces' alpha is the share it takes, then the frame loses it once
+        const bool mark = key >> 21 & 1u;
+        state = hw_blend(0xA9u);
+        state.color.srcFactor = WGPUBlendFactor_Zero;
+        state.color.dstFactor = WGPUBlendFactor_OneMinusDstAlpha;
+        state.color.operation = WGPUBlendOperation_Add;
+        state.alpha.srcFactor = WGPUBlendFactor_Constant;
+        channels = mark ? 8u : 7u;
+        write_color = true;
+        write_depth = false;
+        return g_hw_draw[key] = hw_render_pipeline("hw_vs", fs, write_color, write_depth, mark ? tests[ztest] : WGPUCompareFunction_Always, &state, channels, (key >> 15) & 1u);
+    }
     WGPURenderPipeline p = hw_render_pipeline("hw_vs", fs, write_color, write_depth, tests[ztest], blend ? &state : nullptr, channels, (key >> 15) & 1u);
     if (!p) std::fprintf(stderr, "[gpu] hardware path: no pipeline for key %X\n", key);
     g_hw_draw[key] = p;
@@ -6664,6 +7086,47 @@ WGPURenderPipeline hw_pipeline(std::uint32_t key) {
 }
 
 void flush_pending_cluts();
+
+void whole_take(const std::uint32_t *setup, int width, int rows);
+
+// The whole picture behind a squashed one. A game may draw all of its lines and then squash them into a picture of half the height for the
+// television's fields (one sprite, two texel rows to a line); showing that means showing half of the detail, every line twice. The step
+// that would copy the squashed picture for the screen copies the drawn one instead, at the moment of the squash (the game draws the next
+// frame over it right after). The same number of pixels is copied, so it costs the card nothing. PS2_FULL_LINES=0 shows the squashed one.
+struct WholePicture {
+    std::uint32_t watch = ~0u;  // the frame buffer the squashed picture went to (~0: nothing kept); any other shape or upload there drops it
+    std::uint32_t fbw = 0, psm = 0, width = 0, rows = 0, at = 0;
+    Range range{};
+    std::uint64_t taken = 0, shown = 0, dropped = 0;
+} g_whole;
+
+void whole_drop() {
+    if (g_whole.watch == ~0u) return;
+    g_whole.watch = ~0u;
+    ++g_whole.dropped;
+}
+
+bool whole_on() {
+    static const bool on = os::env("PS2_FULL_LINES") != "0";
+    return on && g_scale == 1;
+}
+
+// Is this sprite the squash? Plain copy (no blending, tests, fog or colour change), the texture's columns one to one, its rows two to one.
+bool whole_squash(const State &st, const Context &c, std::uint64_t attr, const Vertex *v, const std::uint32_t *setup, int minx, int miny, int maxx, int maxy) {
+    if (!(attr & 0x10u) || !(attr & 0x100u) || (attr & 0xE0u)) return false;  // textured, whole texel coordinates; no fog, blending, smoothing
+    if ((c.test & 0x14001u) && ((c.test & 0x4001u) || ((c.test >> 17) & 3u) != 1u)) return false;
+    if (setup[4] != 0 || minx != 0 || miny != 0) return false;
+    const std::uint32_t psm = setup[3], tpsm = setup[14];
+    if ((psm != PSMCT32 && psm != PSMCT24) || (tpsm != PSMCT32 && tpsm != PSMCT24) || setup[1] == setup[12]) return false;
+    const std::uint32_t tfx = static_cast<std::uint32_t>(c.tex0 >> 35) & 3u;
+    if (tfx != 1u && !(tfx == 0u && v[1].r == 0x80 && v[1].g == 0x80 && v[1].b == 0x80)) return false;
+    const int width = maxx + 1, rows = maxy + 1;
+    if (width < 256 || rows < 128 || rows * 2 > 1024 || static_cast<std::uint32_t>(width) * static_cast<std::uint32_t>(rows) * 2u > g_field_words) return false;
+    const int u = static_cast<int>(v[1].u) - static_cast<int>(v[0].u), w = static_cast<int>(v[1].v) - static_cast<int>(v[0].v);  // 1/16 texel
+    const int x = static_cast<int>(v[1].x) - static_cast<int>(v[0].x), y = static_cast<int>(v[1].y) - static_cast<int>(v[0].y);    // 1/16 pixel
+    (void)st;
+    return x > 0 && y > 0 && std::abs(u - x) <= 16 && std::abs(w - 2 * y) <= 32 && v[0].u < 16 && v[0].v < 32;
+}
 
 void draw(const State &st, const Vertex *v, int count) {
     if (g_image.active && !g_image.pending.empty()) flush_image();
@@ -6780,6 +7243,8 @@ void draw(const State &st, const Vertex *v, int count) {
     maxx = std::min(maxx, 2047);
     maxy = std::min(maxy, 2047);
     if (minx > maxx || miny > maxy) return;
+    if (prim == 6 && whole_squash(st, c, attr, v, setup, minx, miny, maxx, maxy) && whole_on()) whole_take(setup, maxx + 1, maxy + 1);
+    else if (setup[1] == g_whole.watch) [[unlikely]] whole_drop();
     if (stat::g_on) stat::shape(st, attr, v, count, flags, minx, miny, maxx, maxy, cache.tex.lo, cache.tex.hi);
     if (g_batch_log_frame > 1 && frame_count() == g_batch_log_frame) {  // PS2_BATCH_LOG=<frame>: every shape of that frame, for working out how the batches could be cut differently offline
         int r[4] = {0, 0, 0, 0};
@@ -7011,6 +7476,7 @@ void draw_tris(const State &st, const Vertex *tris, int tri_count, const std::ui
     }
     const std::uint32_t *setup = cache.setup;
     const std::uint32_t flags = cache.flags;
+    if (setup[1] == g_whole.watch) [[unlikely]] whole_drop();
     const bool fst = flags & 16u, iip = flags & 1u;
     const bool zte = flags & 512u;
     const bool zwrite = zte && !(flags & 32u);
@@ -7189,6 +7655,10 @@ void image_begin(const State &s) {
     im.bpp = bits_per_pixel(im.dpsm);
     im.id = ++g_image_ids ? g_image_ids : ++g_image_ids;
     im.active = im.total != 0;
+    if (g_whole.watch != ~0u && im.active) [[unlikely]] {
+        const Range to = pages(im.dbp, im.dbw, im.dpsm, static_cast<int>(im.dsax), static_cast<int>(im.dsay), static_cast<int>(im.dsax + im.rrw) - 1, static_cast<int>(im.dsay + im.total / im.rrw) - 1);
+        if (to.overlaps(g_whole.range.lo, g_whole.range.hi)) whole_drop();
+    }
     if (stat::g_on && im.active) stat::upload(im.dbp, im.dbw, im.dpsm, static_cast<int>(im.dsax), static_cast<int>(im.dsay), im.rrw, im.total / im.rrw, static_cast<std::uint64_t>(im.total) * im.bpp / 8);
 }
 
@@ -7232,6 +7702,7 @@ void local_copy(const State &s) {
                         static_cast<int>(pos >> 32) & 0x7FF, static_cast<int>(pos >> 48) & 0x7FF, (static_cast<int>(pos >> 32) & 0x7FF) + static_cast<int>(w) - 1,
                         (static_cast<int>(pos >> 48) & 0x7FF) + static_cast<int>(h) - 1);
     mark_rendered(to_copy);
+    if (g_whole.watch != ~0u && to_copy.overlaps(g_whole.range.lo, g_whole.range.hi)) whole_drop();
     clut_invalidate_range(to_copy);
     if (g_dec_on)
         stamp_pages(pages(static_cast<std::uint32_t>(buf >> 32) & 0x3FFFu, static_cast<std::uint32_t>(buf >> 48) & 0x3Fu, static_cast<std::uint32_t>(buf >> 56) & 0x3Fu,
@@ -7379,8 +7850,37 @@ static bool submit_once() {
     return on;
 }
 
+#ifdef PS2_DEKO_MOCK
+// tests/deko_mock: a run without a window shows its picture anyway, on the stand-in's display, with a panel now and then, a change between
+// the console's own screen and the television, and the same picture again.
+void mock_screen() {
+    static std::uint32_t shown = 0;
+    if (!shown && !attach_surface(SurfaceTarget{SurfaceTarget::Vi, nullptr, 0, nullptr, nullptr, 1280, 720})) return;
+    ++shown;
+    if (shown % 700 == 0) resize_surface(shown % 1400 ? 1920 : 1280, shown % 1400 ? 1080 : 720);
+    static const std::vector<std::uint32_t> panel(200 * 40, 0x80FFFFFFu);
+    if (shown % 50 == 10) set_overlay(panel.data(), 200, 40, 20 + shown % 300, 20);
+    if (shown % 50 == 40) set_overlay(nullptr, 0, 0, 0, 0);
+    DisplaySource src{};
+    src.fbw = 10, src.width = 640, src.height = shown % 900 < 450 ? 512 : 448, src.halved = shown & 1;
+    present(src);
+    if (shown % 100 == 0) present_again();
+    if (shown % 333 == 0) {  // the other ways a picture or memory comes back
+        std::vector<std::uint32_t> pixels;
+        std::uint32_t w = 0, h = 0;
+        display_async(src, pixels, w, h);
+        display(src, pixels, w, h);
+        static std::vector<std::uint8_t> memory(kMemorySize);
+        if (download_async(memory.data(), 0x100000, 0x40000, shown)) finish_download(shown);
+    }
+}
+#endif
+
 void flush() {
     if (g_mode == Mode::off) return;
+#ifdef PS2_DEKO_MOCK
+    mock_screen();
+#endif
     flush_all(g_hw_slots > 1);
     if (!submit_once()) submit();
     wt::frame();
@@ -7422,6 +7922,9 @@ void wait_idle() {
     flush_all();
     submit();
     post::drain();
+#ifdef PS2_DEKO3D_RENDER
+    if (native()) return nat::wait();
+#endif
     bool done = false;
     WGPUQueueWorkDoneCallbackInfo cb = WGPU_QUEUE_WORK_DONE_CALLBACK_INFO_INIT;
     cb.mode = WGPUCallbackMode_AllowProcessEvents;
@@ -7441,6 +7944,13 @@ struct PendingDownload {
 
 void collect_download() {
     if (!g_pending.busy || !g_pending.ready) return;
+#ifdef PS2_DEKO3D_RENDER
+    if (native()) {
+        std::memcpy(g_pending.memory + g_pending.offset, nat::read(g_pending.buffer), g_pending.bytes);
+        g_pending.busy = g_pending.ready = false;
+        return;
+    }
+#endif
     const void *mapped = wgpuBufferGetConstMappedRange(g_pending.buffer, 0, g_pending.bytes);
     if (mapped) std::memcpy(g_pending.memory + g_pending.offset, mapped, g_pending.bytes);
     wgpuBufferUnmap(g_pending.buffer);
@@ -7451,7 +7961,7 @@ bool download_async(std::uint8_t *memory, std::uint32_t offset, std::uint32_t by
     collect_download();
     if (g_pending.busy) return false;
     if (g_pending.capacity < bytes) {
-        if (g_pending.buffer) wgpuBufferRelease(g_pending.buffer);
+        if (g_pending.buffer) drop(g_pending.buffer);
         g_pending.capacity = bytes;
         g_pending.buffer = make_buffer(bytes, WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst);
     }
@@ -7461,17 +7971,16 @@ bool download_async(std::uint8_t *memory, std::uint32_t offset, std::uint32_t by
     submit();
     post::drain();
     wt::Scope s(wt::kCopy);
-    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g_device, nullptr);
-    wgpuCommandEncoderCopyBufferToBuffer(enc, g_scale == 1 ? g_vram : g_scratch, offset, g_pending.buffer, 0, bytes);
-    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, nullptr);
-    wgpuQueueSubmit(g_queue, 1, &cmd);
-    wgpuCommandBufferRelease(cmd);
-    wgpuCommandEncoderRelease(enc);
+    copy_now(g_scale == 1 ? g_vram : g_scratch, offset, g_pending.buffer, 0, bytes);
     g_pending.memory = memory;
     g_pending.offset = offset;
     g_pending.bytes = bytes;
     g_pending.serial = serial;
     g_pending.busy = true;
+    if (native()) {  // collect_download waits for it, when the bytes are wanted
+        g_pending.ready = true;
+        return true;
+    }
     WGPUBufferMapCallbackInfo cb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
     cb.mode = WGPUCallbackMode_AllowProcessEvents;
     cb.callback = [](WGPUMapAsyncStatus status, WGPUStringView, void *, void *) {
@@ -7480,6 +7989,54 @@ bool download_async(std::uint8_t *memory, std::uint32_t offset, std::uint32_t by
     };
     wgpuBufferMapAsync(g_pending.buffer, WGPUMapMode_Read, 0, bytes, cb);
     return true;
+}
+
+bool probe_supported() {
+    static const bool on = os::env("PS2_DEPTH_PROBE") != "0";
+    return on && g_hw && !g_live && g_scale == 1;
+}
+
+void probe(std::uint32_t offset, std::uint32_t bytes, std::uint32_t frame) {
+    std::uint32_t slot = ~0u;
+    for (std::uint32_t i = 0; i < std::size(g_probes); ++i) {
+        const Probe &p = g_probes[i];
+        if (p.state == Probe::kFree) slot = i;
+        else if (p.offset == offset && p.frame == frame) return;  // this frame's is taken
+    }
+    if (slot == ~0u) return;
+    Probe &p = g_probes[slot];
+    if (p.capacity < bytes) {
+        if (p.buffer) drop(p.buffer);
+        WGPUBufferDescriptor d = WGPU_BUFFER_DESCRIPTOR_INIT;
+        d.label = WGPUStringView{"probe", 5};
+        d.size = bytes;
+        d.usage = WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst;
+#ifdef PS2_DEKO3D_RENDER
+        if (native()) p.buffer = nat::buffer(bytes, nat::Use::probe);
+        else
+#endif
+            p.buffer = wgpuDeviceCreateBuffer(g_device, &d);
+        p.capacity = p.buffer ? bytes : 0;
+        if (!p.buffer) return;
+    }
+    flush_all(true);  // memory gets the picture and the depth drawn so far, the images stay good
+    p.offset = offset, p.bytes = bytes, p.frame = frame;
+    p.state = Probe::kRecorded;
+    Command look{kRaster, 0, 0, slot};
+    look.hw = 5;
+    g_commands.push_back(look);
+}
+
+bool probe_read(std::uint32_t offset, std::uint32_t frame, std::uint32_t oldest, const std::uint32_t *addresses, std::uint32_t count, std::uint32_t size, std::uint8_t *out) {
+    std::lock_guard lock(g_probe_lock);
+    for (const Probe &p : g_probes) {
+        if (p.state != Probe::kReady || !p.mapped || p.offset != offset || frame - p.frame > oldest) continue;
+        for (std::uint32_t i = 0; i < count; ++i)
+            if (addresses[i] < offset || addresses[i] - offset + size > p.bytes) return false;
+        for (std::uint32_t i = 0; i < count; ++i) std::memcpy(out + i * size, p.mapped + (addresses[i] - offset), size);
+        return true;
+    }
+    return false;
 }
 
 bool finish_download(std::uint32_t serial) {
@@ -7522,12 +8079,7 @@ void copy_buffer(WGPUBuffer from, std::uint64_t from_offset, WGPUBuffer to, std:
     flush_all();
     submit();
     post::drain();
-    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g_device, nullptr);
-    wgpuCommandEncoderCopyBufferToBuffer(enc, from, from_offset, to, to_offset, bytes);
-    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, nullptr);
-    wgpuQueueSubmit(g_queue, 1, &cmd);
-    wgpuCommandBufferRelease(cmd);
-    wgpuCommandEncoderRelease(enc);
+    copy_now(from, from_offset, to, to_offset, bytes);
 }
 }
 
@@ -7537,7 +8089,7 @@ void trip_save(std::uint32_t slot, std::uint32_t offset, std::uint32_t bytes) {
     TripCopy &t = g_trip[slot % kTripSlots];
     const std::uint64_t size = static_cast<std::uint64_t>(bytes) * g_scale * g_scale;
     if (t.capacity < size) {
-        if (t.buffer) wgpuBufferRelease(t.buffer);
+        if (t.buffer) drop(t.buffer);
         t.buffer = make_buffer(size, WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst);
         t.capacity = size;
     }
@@ -7615,6 +8167,7 @@ void vram_trace_batch(const char *what) {
 void write_state(const std::vector<std::uint32_t> &vram, std::uint32_t scale, const std::vector<std::uint32_t> &clut) {
     wait_idle();
     ++g_picture_epoch;
+    whole_drop();
     if (stat::g_on) stat::state_loaded();
     if (hwcache::g_on) hwcache::state_loaded();
     dec_reset();  // memory and palette are new: nothing kept is valid
@@ -7645,14 +8198,14 @@ void write_state(const std::vector<std::uint32_t> &vram, std::uint32_t scale, co
                         break;
                     }
     if (from == to && vram.size() == words * to) {
-        wgpuQueueWriteBuffer(g_queue, g_vram, 0, vram.data(), vram.size() * 4);
+        queue_write(g_queue, g_vram, 0, vram.data(), vram.size() * 4);
     } else {
         std::vector<std::uint32_t> layers(words * to);
         for (std::size_t w = 0; w < words; ++w)
             for (std::uint32_t k = 0; k < to; ++k) layers[w * to + k] = vram[w * from];
-        wgpuQueueWriteBuffer(g_queue, g_vram, 0, layers.data(), layers.size() * 4);
+        queue_write(g_queue, g_vram, 0, layers.data(), layers.size() * 4);
     }
-    if (clut.size() >= kClutEntries) wgpuQueueWriteBuffer(g_queue, g_clut, static_cast<std::uint64_t>(g_clut_slot) * kClutEntries * 4, clut.data(), kClutEntries * 4);
+    if (clut.size() >= kClutEntries) queue_write(g_queue, g_clut, static_cast<std::uint64_t>(g_clut_slot) * kClutEntries * 4, clut.data(), kClutEntries * 4);
     if (g_live) hw::pal_state(from == to && to == 1 && vram.size() == words ? vram.data() : nullptr, vram.size());
     if (g_live) hw::live_state_loaded();  // memory is the truth: the card's pictures are dropped, nothing is written back
     wait_idle();
@@ -7677,6 +8230,12 @@ void stats() {
 void configure_surface() {
     post::drain();  // no present of the old swap chain may be in flight
     ++g_picture_epoch;
+#ifdef PS2_DEKO3D_RENDER
+    if (native()) {
+        nat::screen_resize(g_surface, g_surface_width, g_surface_height);
+        return;
+    }
+#endif
     WGPUSurfaceConfiguration config = WGPU_SURFACE_CONFIGURATION_INIT;
     config.device = g_device;
     config.format = g_surface_format;
@@ -7709,12 +8268,31 @@ const char *present_mode_name(WGPUPresentMode mode) {
 bool attach_surface(const SurfaceTarget &target) {
     if (g_mode != Mode::primary || !g_device) return false;
     post::drain();
+#ifdef PS2_DEKO3D_RENDER
+    if (native()) {
+        if (target.kind != SurfaceTarget::Vi) return false;
+        g_surface_width = target.width;
+        g_surface_height = target.height;
+        ++g_picture_epoch;
+        g_surface = nat::screen_open(target.surface, g_surface_width, g_surface_height);
+        if (!g_surface) {
+            std::fprintf(stderr, "[gpu] the display's swap chain could not be made: showing the picture through SDL instead\n");
+            return false;
+        }
+        g_surface_format = WGPUTextureFormat_RGBA8Unorm;
+        g_present_mode = WGPUPresentMode_Fifo;
+        g_blit = nat::program(nat::DrawProgram{"vs", (g_scale == 1 && os::env("PS2_LOOK") == "0") ? "fs_fast" : "fs"});
+        g_blit_params = nat::buffer(32, nat::Use::plain);
+        g_blit_group = nat::bindings({{0, nat::Kind::storage, g_scratch}, {1, nat::Kind::uniform, g_blit_params, 32}});
+        return g_blit && g_blit_params;
+    }
+#endif
     WGPUSurfaceDescriptor sd = WGPU_SURFACE_DESCRIPTOR_INIT;
 #ifdef __EMSCRIPTEN__
     WGPUEmscriptenSurfaceSourceCanvasHTMLSelector canvas = WGPU_EMSCRIPTEN_SURFACE_SOURCE_CANVAS_HTML_SELECTOR_INIT;
     canvas.selector = view(target.selector ? target.selector : "#canvas");
     sd.nextInChain = &canvas.chain;
-#elif defined(_WIN32)
+#elif defined(_WIN32) && !defined(PS2_DEKO_MOCK)
     WGPUSurfaceSourceWindowsHWND hwnd = WGPU_SURFACE_SOURCE_WINDOWS_HWND_INIT;
     if (target.kind != SurfaceTarget::Win32) return false;
     hwnd.hinstance = target.display;
@@ -7741,8 +8319,8 @@ bool attach_surface(const SurfaceTarget &target) {
     }
 #endif
     if (target.kind == SurfaceTarget::Vi) {  // PS2_VK_PRESENT=1: the Switch's display, from the shim's own call
-#if defined(__SWITCH__) && defined(PS2_VULKAN)
-        g_surface = wgpuCreateViSurface(g_instance, target.surface);
+#if (defined(__SWITCH__) && defined(PS2_VULKAN)) || defined(PS2_DEKO3D_RENDER)
+        g_surface = wgpuCreateViSurface(g_instance, target.surface);  // (the PC stand-in's too)
 #else
         return false;
 #endif
@@ -7795,7 +8373,7 @@ bool attach_surface(const SurfaceTarget &target) {
     g_surface_width = target.width;
     g_surface_height = target.height;
     configure_surface();
-#if defined(__SWITCH__) && defined(PS2_VULKAN)
+#if (defined(__SWITCH__) && defined(PS2_VULKAN)) || defined(PS2_DEKO3D_RENDER)
     // A surface whose swap chain could not be made presents nothing at all, and the SDL path has already been given up by then: the
     // first console run of PS2_VK_PRESENT=1 ended in a black screen exactly that way. Give the surface up instead, so the window code
     // keeps showing the picture through SDL.
@@ -7926,7 +8504,7 @@ struct PresentLog {
         const double seconds = std::chrono::duration<double>(now - since).count();
         if (seconds < 1.0) return;
         const double n = std::max<double>(pictures - same, 1.0);  // pictures that went to the screen
-        std::fprintf(stderr, "[present] %u pictures in %.2f s (%u not presented, nothing had changed); per picture presented: flush %.2f ms, acquire %.2f ms, submit %.2f ms, present %.2f ms (%s)\n", pictures, seconds, same,
+        std::fprintf(stderr, "[present] %u pictures in %.2f s (%u not presented, nothing had changed); %llu so far with all their lines; per picture presented: flush %.2f ms, acquire %.2f ms, submit %.2f ms, present %.2f ms (%s)\n", pictures, seconds, same, static_cast<unsigned long long>(g_whole.shown),
                      flush / n, acquire / n, submit / n, present / n, present_mode_name(g_present_mode));
         since = now;
         flush = acquire = submit = present = 0;
@@ -8023,6 +8601,30 @@ std::uint32_t display_params(const DisplaySource &src, std::uint32_t scratch_at)
                         o.active ? 1u : 0u, o.fbp, o.fbw, o.psm, o.dbx, o.dby, static_cast<std::uint32_t>(o.x), static_cast<std::uint32_t>(o.y), o.width, o.height});
 }
 
+// The squash is about to be drawn: copy the picture it reads, all of its lines, to the place the next present() reads from.
+void whole_take(const std::uint32_t *setup, int width, int rows) {
+    g_why = kWhyCopy;
+    flush_all(true);
+    g_why = kWhyFlush;
+    DisplaySource from{};
+    from.fbp = setup[12], from.fbw = setup[13], from.psm = setup[14], from.width = static_cast<std::uint32_t>(width), from.height = static_cast<std::uint32_t>(rows) * 2u;
+    g_whole.at = field_base(g_field);
+    push_display(from, g_whole.at, display_params(from, g_whole.at));
+    g_whole.watch = setup[1], g_whole.fbw = setup[2], g_whole.psm = setup[3];
+    g_whole.width = from.width, g_whole.rows = static_cast<std::uint32_t>(rows);
+    g_whole.range = pages(setup[1], setup[2], setup[3], 0, 0, width - 1, rows - 1);
+    ++g_whole.taken;
+}
+
+// Does the screen show the squashed picture of g_whole? Then `at` is where the whole one's first shown line lies.
+bool whole_match(const DisplaySource &src, std::uint32_t &at) {
+    const WholePicture &w = g_whole;
+    if (w.watch == ~0u || w.watch != src.fbp || w.fbw != src.fbw || w.psm != src.psm || !src.halved || src.overlay.active || src.dbx || w.width != src.width || g_scale != 1) return false;
+    if (src.dby + (src.height + 1) / 2 > w.rows) return false;
+    at = w.at + src.dby * 2u * w.width;
+    return true;
+}
+
 std::uint32_t scale() { return g_scale; }
 
 void set_scale(std::uint32_t new_scale) {
@@ -8053,16 +8655,22 @@ void set_scale(std::uint32_t new_scale) {
     tiles::configure(static_cast<int>(g_scale), g_tile, g_strips, g_strip_ratio);
     g_strips = tiles::strips() != 0;
 
-    if (g_vram) wgpuBufferRelease(g_vram);
-    if (g_scratch) wgpuBufferRelease(g_scratch);
-    if (g_readback) wgpuBufferRelease(g_readback);
+    if (g_vram) drop(g_vram);
+    if (g_scratch) drop(g_scratch);
+    if (g_readback) drop(g_readback);
     g_vram = make_buffer(static_cast<std::uint64_t>(kMemorySize) * g_scale * g_scale, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst);
     g_scratch = make_buffer((static_cast<std::uint64_t>(g_copy_words) + 2ull * g_field_words) * 4, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc);
     g_readback = make_buffer(static_cast<std::uint64_t>(g_copy_words) * 4, WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst);
 
     rebuild_group();
+#ifdef PS2_DEKO3D_RENDER
+    if (native() && g_blit_params) {
+        if (g_blit_group) drop(g_blit_group);
+        g_blit_group = nat::bindings({{0, nat::Kind::storage, g_scratch}, {1, nat::Kind::uniform, g_blit_params, 32}});
+    }
+#endif
     if (g_blit_layout && g_blit_params) {
-        if (g_blit_group) wgpuBindGroupRelease(g_blit_group);
+        if (g_blit_group) drop(g_blit_group);
         WGPUBindGroupEntry be[2] = {WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT};
         be[0].binding = 0;
         be[0].buffer = g_scratch;
@@ -8089,7 +8697,7 @@ void set_scale(std::uint32_t new_scale) {
         const float aspect = g_options.widescreen ? 16.0f / 9.0f : 4.0f / 3.0f;
         const float vw = std::min(sw, sh * aspect), vh = vw / aspect;
         const std::uint32_t blit[8] = {g_last_src.width * g_scale, g_last_src.height * g_scale, current, previous, 0u, static_cast<std::uint32_t>(vw), static_cast<std::uint32_t>(vh), ps2::video_options()};
-        wgpuQueueWriteBuffer(g_queue, g_blit_params, 0, blit, sizeof blit);
+        queue_write(g_queue, g_blit_params, 0, blit, sizeof blit);
         ++g_field;
         g_have_previous = true;
         submit();
@@ -8130,6 +8738,34 @@ void picture_key(const DisplaySource &src, std::uint32_t (&key)[29]) {
                                      static_cast<std::uint32_t>(o.x), static_cast<std::uint32_t>(o.y), o.width, o.height, g_surface_width, g_surface_height,
                                      g_options.widescreen ? 1u : 0u, ps2::video_options(), g_scale, g_overlay.on ? 1u : 0u, g_overlay.x, g_overlay.y, g_overlay.width, g_overlay.height, g_picture_epoch};
     std::memcpy(key, words, sizeof words);
+}
+
+void acquire_picture(WGPUSurfaceTexture &st) {
+#ifdef PS2_DEKO3D_RENDER
+    if (native()) {
+        st.status = nat::screen_acquire(g_surface) ? WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal : WGPUSurfaceGetCurrentTextureStatus_Error;
+        return;
+    }
+#endif
+    wgpuSurfaceGetCurrentTexture(g_surface, &st);
+}
+
+// Everything recorded, and the picture onto the acquired one; then the hand-over of it.
+void submit_to_screen(WGPUTextureView target) {
+#ifdef PS2_DEKO3D_RENDER
+    g_to_screen = native();
+    submit(target);
+    g_to_screen = false;
+#else
+    submit(target);
+#endif
+}
+
+void present_picture() {
+#ifdef PS2_DEKO3D_RENDER
+    if (native()) return nat::screen_present(g_surface);
+#endif
+    wgpuSurfacePresent(g_surface);
 }
 
 bool present(const DisplaySource &src) {
@@ -8177,11 +8813,17 @@ bool present(const DisplaySource &src) {
         ++g_same.shown;
     }
     log.skipped(false);
-    const std::uint32_t current = field_base(g_field), previous = field_base(g_field + 1);
+    std::uint32_t current = field_base(g_field);
+    const std::uint32_t previous = field_base(g_field + 1);
     static const bool weave_off = std::getenv("PS2_NO_DEINTERLACE") != nullptr;
-    const bool blend = src.halved && g_have_previous && g_last_width == src.width && g_last_height == src.height && !weave_off;
-    const std::uint32_t param = display_params(src, current);
-    push_display(src, current, param);
+    const bool whole = whole_match(src, current);  // every line of the picture is there already: nothing to copy, no fields to blend
+    const bool blend = !whole && src.halved && g_have_previous && g_last_width == src.width && g_last_height == src.height && !weave_off;
+    if (whole) {
+        ++g_whole.shown;
+    } else {
+        if (g_whole.at == current) whole_drop();
+        push_display(src, current, display_params(src, current));
+    }
     const float sw = static_cast<float>(g_surface_width), sh = static_cast<float>(g_surface_height);
     const float aspect = g_options.widescreen ? 16.0f / 9.0f : 4.0f / 3.0f;
     const float vw = std::min(sw, sh * aspect), vh = vw / aspect;
@@ -8189,8 +8831,8 @@ bool present(const DisplaySource &src) {
     post::drain();  // the last picture is presented before this one's acquire
     std::memcpy(post::g_blit, blit, sizeof blit);  // written by the next submit (its job with the submit thread), before the frame's other writes
     post::g_blit_pending = true;
-    ++g_field;
-    g_have_previous = true;
+    if (!whole || g_whole.at == field_base(g_field)) ++g_field;  // the whole picture shown a second time stays where it is
+    g_have_previous = !whole;  // no field of this picture is there to blend with
     g_last_width = src.width;
     g_last_height = src.height;
     if (log.on) log.lap(log.flush);
@@ -8203,7 +8845,7 @@ bool present(const DisplaySource &src) {
     if (faked && fake.status) st.status = static_cast<WGPUSurfaceGetCurrentTextureStatus>(fake.status);
     else {
         wt::Scope s(wt::kAcquire);
-        wgpuSurfaceGetCurrentTexture(g_surface, &st);
+        acquire_picture(st);
     }
     ps2::hitch::enter_present_stage(nullptr);
     const double acquire_ms = std::chrono::duration<double, std::milli>(PresentLog::Clock::now() - acquire_from).count();
@@ -8216,11 +8858,11 @@ bool present(const DisplaySource &src) {
         if (reconfigure) configure_surface();
         return true;
     }
-    WGPUTextureView target = wgpuTextureCreateView(st.texture, nullptr);
+    WGPUTextureView target = native() ? nullptr : wgpuTextureCreateView(st.texture, nullptr);
     const auto submit_from = PresentLog::Clock::now();
     ps2::hitch::enter_present_stage("submitting the picture (submit)");
     post::g_present_texture = st.texture;
-    submit(target);
+    submit_to_screen(target);
     post::g_present_texture = nullptr;
     if (log.on) log.lap(log.submit);
     if (!post::g_presented_async) {  // else the submit thread presents it and releases the texture (post)
@@ -8228,7 +8870,7 @@ bool present(const DisplaySource &src) {
         ps2::hitch::enter_present_stage("presenting the picture (wgpuSurfacePresent)");
         {
             wt::Scope s(wt::kPresent);
-            wgpuSurfacePresent(g_surface);
+            present_picture();
         }
 #endif
         ps2::hitch::enter_present_stage(nullptr);
@@ -8238,8 +8880,10 @@ bool present(const DisplaySource &src) {
             if (slow < 20 || slow % 100 == 0) std::fprintf(stderr, "[present] submitting and presenting a picture took %.0f ms (slow %u)\n", ms, slow + 1);
             ++slow;
         }
-        wgpuTextureViewRelease(target);
-        wgpuTextureRelease(st.texture);
+        if (!native()) {
+            wgpuTextureViewRelease(target);
+            wgpuTextureRelease(st.texture);
+        }
     }
     ps2::hitch::enter_present_stage(nullptr);
     if (ps2::hitch::on()) {  // PS2_HITCH_LOG=<ms>: a picture whose hand-over took long, with the steps of it (docs/hitches.md)
@@ -8339,6 +8983,12 @@ bool make_overlay_pipeline() {
 
 void set_overlay(const std::uint32_t *rgba, std::uint32_t width, std::uint32_t height, std::uint32_t x, std::uint32_t y) {
     post::drain();
+#ifdef PS2_DEKO3D_RENDER
+    // no program for the panel among the console's shaders (dksh_table.cpp): the layer copies its pixels onto the screen's image
+    if (g_surface) native() ? nat::screen_overlay(g_surface, rgba, width, height, x, y) : wgpuDekoOverlay(g_surface, rgba, width, height, x, y);
+    ++g_picture_epoch;
+    return;
+#endif
     if (!rgba || !width || !height || !g_surface) {
         g_overlay.on = false;
         ++g_picture_epoch;
@@ -8347,8 +8997,8 @@ void set_overlay(const std::uint32_t *rgba, std::uint32_t width, std::uint32_t h
     if (!g_overlay.pipeline && !make_overlay_pipeline()) return;
     const std::uint64_t bytes = static_cast<std::uint64_t>(width) * height * 4;
     if (bytes > g_overlay.capacity) {
-        if (g_overlay.group) wgpuBindGroupRelease(g_overlay.group);
-        if (g_overlay.pixels) wgpuBufferRelease(g_overlay.pixels);
+        if (g_overlay.group) drop(g_overlay.group);
+        if (g_overlay.pixels) drop(g_overlay.pixels);
         g_overlay.capacity = std::max<std::uint64_t>(bytes, 1u << 20);
         g_overlay.pixels = make_buffer(g_overlay.capacity, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
         WGPUBindGroupEntry be[2] = {WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT};
@@ -8365,9 +9015,9 @@ void set_overlay(const std::uint32_t *rgba, std::uint32_t width, std::uint32_t h
         g_overlay.group = wgpuDeviceCreateBindGroup(g_device, &bd);
     }
     ++g_picture_epoch;
-    wgpuQueueWriteBuffer(g_queue, g_overlay.pixels, 0, rgba, bytes);
+    queue_write(g_queue, g_overlay.pixels, 0, rgba, bytes);
     const std::uint32_t rect[4] = {x, y, width, height};
-    wgpuQueueWriteBuffer(g_queue, g_overlay.rect, 0, rect, sizeof rect);
+    queue_write(g_queue, g_overlay.rect, 0, rect, sizeof rect);
     g_overlay.x = x;
     g_overlay.y = y;
     g_overlay.width = width;
@@ -8386,19 +9036,20 @@ bool present_again() {
     const float aspect = g_options.widescreen ? 16.0f / 9.0f : 4.0f / 3.0f;
     const float vw = std::min(sw, sh * aspect), vh = vw / aspect;
     const std::uint32_t tail[3] = {static_cast<std::uint32_t>(vw), static_cast<std::uint32_t>(vh), ps2::video_options()};
-    wgpuQueueWriteBuffer(g_queue, g_blit_params, 20, tail, sizeof tail);
+    queue_write(g_queue, g_blit_params, 20, tail, sizeof tail);
     WGPUSurfaceTexture st = WGPU_SURFACE_TEXTURE_INIT;
-    wgpuSurfaceGetCurrentTexture(g_surface, &st);
+    acquire_picture(st);
     if (st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal && st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal) {
         if (st.texture) wgpuTextureRelease(st.texture);
         if (st.status == WGPUSurfaceGetCurrentTextureStatus_Outdated || st.status == WGPUSurfaceGetCurrentTextureStatus_Lost) configure_surface();
         return false;
     }
-    WGPUTextureView target = wgpuTextureCreateView(st.texture, nullptr);
-    submit(target);
+    WGPUTextureView target = native() ? nullptr : wgpuTextureCreateView(st.texture, nullptr);
+    submit_to_screen(target);
 #ifndef __EMSCRIPTEN__
-    wgpuSurfacePresent(g_surface);
+    present_picture();
 #endif
+    if (native()) return true;
     wgpuTextureViewRelease(target);
     wgpuTextureRelease(st.texture);
     return true;
@@ -8425,14 +9076,18 @@ bool display_async(const DisplaySource &src, std::vector<std::uint32_t> &rgba, s
 #ifdef __EMSCRIPTEN__
     wgpuInstanceProcessEvents(g_instance);
 #else
-    wgpuDevicePoll(g_device, false, nullptr);
+    if (!native()) wgpuDevicePoll(g_device, false, nullptr);
 #endif
     Copy *newest = nullptr;
     for (Copy &c : g_copies)
         if (c.ready && (!newest || c.order > newest->order)) newest = &c;
     if (newest) {
         const std::uint64_t bytes = static_cast<std::uint64_t>(newest->width) * newest->height * 4;
+#ifdef PS2_DEKO3D_RENDER
+        const void *mapped = native() ? nat::read(newest->buffer) : wgpuBufferGetConstMappedRange(newest->buffer, 0, bytes);
+#else
         const void *mapped = wgpuBufferGetConstMappedRange(newest->buffer, 0, bytes);
+#endif
         if (mapped) {
             rgba.resize(static_cast<std::size_t>(newest->width) * newest->height);
             std::memcpy(rgba.data(), mapped, bytes);
@@ -8441,7 +9096,7 @@ bool display_async(const DisplaySource &src, std::vector<std::uint32_t> &rgba, s
         }
         for (Copy &c : g_copies)
             if (c.ready && c.order <= newest->order) {
-                wgpuBufferUnmap(c.buffer);
+                if (!native()) wgpuBufferUnmap(c.buffer);
                 c.ready = c.busy = false;
             }
         if (!mapped) newest = nullptr;
@@ -8452,7 +9107,7 @@ bool display_async(const DisplaySource &src, std::vector<std::uint32_t> &rgba, s
     if (slot) {
         const std::uint64_t bytes = static_cast<std::uint64_t>(src.width) * src.height * g_scale * g_scale * 4;
         if (slot->size < bytes) {
-            if (slot->buffer) wgpuBufferRelease(slot->buffer);
+            if (slot->buffer) drop(slot->buffer);
             slot->size = bytes;
             slot->buffer = make_buffer(bytes, WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst);
         }
@@ -8460,16 +9115,15 @@ bool display_async(const DisplaySource &src, std::vector<std::uint32_t> &rgba, s
         const std::uint32_t param = display_params(src, 0);
         push_display(src, 0, param);
         submit();
-        WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g_device, nullptr);
-        wgpuCommandEncoderCopyBufferToBuffer(enc, g_scratch, 0, slot->buffer, 0, bytes);
-        WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, nullptr);
-        wgpuQueueSubmit(g_queue, 1, &cmd);
-        wgpuCommandBufferRelease(cmd);
-        wgpuCommandEncoderRelease(enc);
+        copy_now(g_scratch, 0, slot->buffer, 0, bytes);
         slot->busy = true;
         slot->order = ++g_copy_order;
         slot->width = src.width * g_scale;
         slot->height = src.height * g_scale;
+        if (native()) {
+            slot->ready = true;  // read at the next call
+            return newest != nullptr;
+        }
         WGPUBufferMapCallbackInfo cb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
         cb.mode = WGPUCallbackMode_AllowProcessEvents;
         cb.callback = [](WGPUMapAsyncStatus status, WGPUStringView, void *copy, void *) {
@@ -8483,17 +9137,39 @@ bool display_async(const DisplaySource &src, std::vector<std::uint32_t> &rgba, s
     return newest != nullptr;
 }
 
+// PS2_FULL_LINES=check: the squashed picture (at 0) must be the kept one with every two lines mixed; prints how far each value is off on average.
+void whole_check(const DisplaySource &src, std::uint32_t at) {
+    std::vector<std::uint32_t> half(static_cast<std::size_t>(src.width) * src.height), full(half.size());
+    read_back(g_scratch, half.size() * 4, half.data());
+    read_back(g_scratch, full.size() * 4, full.data(), static_cast<std::uint64_t>(at) * 4);
+    double best = 1e9;
+    for (const int o : {-1, 1}) {
+        std::uint64_t sum = 0, count = 0;
+        for (std::uint32_t y = 2; y + 2 < src.height; y += 2)
+            for (std::uint32_t x = 0; x < src.width; ++x) {
+                const std::uint32_t a = full[y * src.width + x], b = full[(y + o) * src.width + x], c = half[y * src.width + x];
+                for (int k = 0; k < 24; k += 8) sum += static_cast<std::uint64_t>(std::abs(static_cast<int>(((a >> k) & 255u) + ((b >> k) & 255u)) / 2 - static_cast<int>((c >> k) & 255u)));
+                count += 3;
+            }
+        best = std::min(best, static_cast<double>(sum) / static_cast<double>(count));
+    }
+    std::fprintf(stderr, "[full-lines] frame %llu off by %.3f\n", static_cast<unsigned long long>(frame_count()), best);
+}
+
 bool display(const DisplaySource &src, std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height) {
     g_last_src = src;
     apply_pending_scale();
     flush_all();
-    const std::uint32_t param = display_params(src, 0);
-    push_display(src, 0, param);
+    std::uint32_t at = 0;
+    const bool whole = whole_match(src, at);
+    static const bool check = os::env("PS2_FULL_LINES") == "check";
+    if (!whole || check) push_display(src, 0, display_params(src, 0));
     submit();
+    if (whole && check) whole_check(src, at);
     width = src.width * g_scale;
     height = src.height * g_scale;
     rgba.resize(static_cast<std::size_t>(width) * height);
-    read_back(g_scratch, rgba.size() * 4, rgba.data());
+    read_back(g_scratch, rgba.size() * 4, rgba.data(), static_cast<std::uint64_t>(at) * 4);
     return true;
 }
 

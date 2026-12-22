@@ -1,0 +1,14 @@
+{
+  "container_format": "ISO-2048",
+  "raw_sector_size": 2048,
+  "total_sectors": 2211360,
+  "layer1_start": 0,
+  "disc_id": "SLES-52036",
+  "boot_elf": "SLES_520.36",
+  "boot_raw": "cdrom0:\\SLES_520.36;1",
+  "vmode": "PAL",
+  "version": "1.00",
+  "profile": "auto-iso9660",
+  "iso_files": 100,
+  "unindexed_regions": 0
+}

@@ -503,6 +503,7 @@ std::uint32_t kernel_alloc(std::uint32_t size) {
     g_kernel_top += (size + 15u) & ~15u;
     if (g_kernel_top > kInterruptStack - 0x4000u) std::fprintf(stderr, "[iop] kernel area exhausted\n");
     std::memset(ram_ptr(at), 0, size);
+    ram_written(at, size);
     return at;
 }
 
@@ -858,6 +859,7 @@ std::int32_t link_module(const std::vector<std::uint8_t> &data, const std::strin
     const std::uint32_t base = alloc(total + 0x40u);
     if (!base) return -1;
     std::memset(ram_ptr(base), 0, total);
+    ram_written(base, total);
     std::memcpy(ram_ptr(base), data.data() + load_off, load_size);
     relocate(elf, base, total, type == 0xFF81u);
     if (elf.bad) {
@@ -903,6 +905,7 @@ bool start_module(int id, const std::string &args, std::function<void(int, int)>
     for (std::size_t i = 0; i < argv.size(); ++i) {
         set_ram32(argv_at + 4u * static_cast<std::uint32_t>(i), text);
         std::memcpy(ram_ptr(text), argv[i].c_str(), argv[i].size() + 1);
+        ram_written(text, argv[i].size() + 1);
         text += static_cast<std::uint32_t>(argv[i].size() + 1);
     }
     set_ram32(argv_at + 4u * static_cast<std::uint32_t>(argv.size()), 0);
@@ -1029,6 +1032,7 @@ void state(ps2::state::Stream &s) {
     s.tag("iop");
     s.pod(g_cpu);
     s.bytes(g_ram, kRamSize);
+    ram_written(0, kRamSize);
     kernel::state(s);
     kernel::libs_state(s);
     kernel::cdvd_state(s);

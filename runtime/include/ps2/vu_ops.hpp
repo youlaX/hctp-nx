@@ -1826,4 +1826,258 @@ inline void vhand_skin(const Reg128 &vf1, std::uint8_t *mem, std::uint16_t &i3, 
 }
 #endif
 
+// ---- SmackDown Here Comes the Pain, VU1 programs A263841B12987404 (kClip) and 9F00B30CC2BA4CB2: a lit triangle strip, by hand ----
+//
+// A batch at TOP: the GIF tag (vertex count in the low 15 bits), then two quadwords a vertex: S, T, 1 and in w the number of a
+// transformed point; the vertex colour. Per point, in tables of 160: +0 the depth to clip with (z), +160 Q (w), +320 the screen
+// position, +480 the light. From TOP+33: the tag, then ST, RGBA and XYZF of every vertex, for the XGKICK at the end.
+//   ST = (st + vf29.xy) * Q (kClip only)    RGBA = min(colour * vf1 * light + colour * vf2, 255)    XYZF = position in 1/16
+// A vertex gets the "no drawing kick" bit when its triangle has a corner behind the near plane, turns away (vi8 = 32 asks for the test)
+// or leaves the guard band. vi5, vi9 and vi10 keep "near", "outside the guard band" and "outside the screen" of the last three.
+// kClip sends a triangle that needs real clipping to the translated code: it does that one vertex, and its loop comes back here.
+//
+// The registers, flags and memory a run leaves are the program's own (PS2_VU_CHECK=1 compares them with the interpreter); only for the
+// copy of the program that no longer gathers sticky flags. On by default, PS2_VU_HAND_STRIP=0 turns it off.
+#if PS2_VU_DAZ
+inline bool vhand_strip_on() {
+    static const bool on = [] {
+        const char *v = std::getenv("PS2_VU_HAND_STRIP");
+        return !v || std::strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
+enum VHandStrip { kStripNotTaken, kStripStopped, kStripDone };
+
+template <bool kClip>
+struct VHandStripper {
+    static constexpr v4u kAll = {~0u, ~0u, ~0u, ~0u}, kXYZ = {~0u, ~0u, ~0u, 0u}, kXY = {~0u, ~0u, 0u, 0u}, kZ = {0u, 0u, ~0u, 0u};
+    std::uint8_t *mem;
+    v4u diffuse, ambient, white, clip_offset, st_offset, screen, guard, light_w;
+    // the vertex worked on
+    v4u raw_st, raw_colour, raw_light, raw_q, raw_position, colour, light, st, lit, base, position, clip, out_st, out_rgba, limited, out_xyz;
+
+    static PS2_VU_INLINE v4u shadow(v4u x) { return vopaque(vclamp(x)); }
+    static PS2_VU_INLINE v4u times_one(v4u x) { return (v4u)((v4f)x * (v4f)vopaque(vsplat(0x3F800000u))); }
+
+    PS2_VU_INLINE void setup(const Vu0Regs &r, std::uint8_t *memory) {
+        mem = memory;
+        diffuse = vshadow(r.vf[1]);
+        ambient = vshadow(r.vf[2]);
+        const v4u v15 = vshadow(r.vf[15]), v29 = vshadow(r.vf[29]);
+        clip_offset = v4u{v15[2], v15[2], v15[0], 0u};
+        st_offset = v4u{v29[0], v29[1], 0x80000000u, 0x80000000u};  // adding -0 leaves z and w as they are
+        guard = vabs(vsplat(v15[3]));
+        screen = vabs(vsplat(vshadow(r.vf[11])[3]));
+        light_w = vshadow(r.vf[5]);
+        white = vshadow(r.vf[10]);
+    }
+
+    PS2_VU_INLINE void transform(std::uint16_t at) {
+        const std::uint8_t *record = qword(mem, at + 0u);
+        raw_st = vload_ptr(record);
+        std::uint16_t point;
+        std::memcpy(&point, record + 12, 2);
+        raw_colour = vload_ptr(qword(mem, at + 1u));
+        raw_light = vload_ptr(qword(mem, point + 480u));
+        raw_q = vload_ptr(qword(mem, point + 160u));
+        raw_position = vload_ptr(qword(mem, point + 320u));
+        position = shadow(raw_position);
+        colour = shadow(raw_colour);
+        light = shadow(raw_light);
+        if constexpr (kClip) light = vsel(light_w, light, kXYZ);
+        st = vaddd(shadow(raw_st), st_offset);
+        clip = vaddd(vsel(position, shadow(vload_ptr(qword(mem, point + 0u))), kZ), clip_offset);
+        lit = vmuld(colour, diffuse);
+        base = vmuld(lit, light);
+        const v4u sum = vmaddd(base, colour, ambient);
+        if constexpr (kClip) out_st = vflush_mul_value(vmuld(st, vsplat(shadow(raw_q)[3])), kAll);
+        else out_st = times_one(st);
+#if defined(__aarch64__)
+        limited = (v4u)vminq_f32((float32x4_t)sum, (float32x4_t)white);
+        out_rgba = (v4u)vcvtq_s32_f32((float32x4_t)limited);
+        out_xyz = (v4u)vcvtq_n_s32_f32((float32x4_t)position, 4);  // clamped, so a NaN pattern counts as the largest number as in vftoi
+#else
+        limited = vmin(vflush_mul_value(sum, kAll), white);
+        out_rgba = vftoi(limited, 0);
+        out_xyz = vftoi(raw_position, 4);
+#endif
+    }
+
+    // bits 0-1: outside the screen in x, y; 2-3: outside the guard band; 4: behind the near plane; 5: `facing` lane y is negative
+    PS2_VU_INLINE std::uint32_t outcode(v4u facing) const {
+        const v4u size = vabs(clip);
+        const v4u out_screen = (v4u)((v4f)size > (v4f)screen), out_guard = (v4u)((v4f)size > (v4f)guard);
+        const v4u behind = (v4u)((v4i)clip >> 31) & out_guard, turned = (v4u)((v4i)facing >> 31);
+        const v4u m = (out_screen & v4u{1u, 2u, 0u, 0u}) | (out_guard & v4u{4u, 8u, 0u, 0u}) | (behind & v4u{0u, 0u, 16u, 0u}) | (turned & v4u{0u, 32u, 0u, 0u});
+#if defined(__aarch64__)
+        return vaddvq_u32((uint32x4_t)m);
+#else
+        return m[0] | m[1] | m[2];
+#endif
+    }
+
+    PS2_VU_INLINE void write(std::uint16_t at, v4u xyz) const {
+        std::memcpy(qword(mem, at + 0u), &out_st, 16);
+        std::memcpy(qword(mem, at + 1u), &out_rgba, 16);
+        std::memcpy(qword(mem, at + 2u), &xyz, 16);
+    }
+};
+
+// kStart: from the program's first instruction (nothing is changed when it answers kStripNotTaken); else from the head of its loop
+template <bool kClip, bool kStart, class Flags>
+PS2_VU_INLINE VHandStrip vhand_strip(Vu0Regs &r, std::uint8_t *mem, Flags &fl, v4u &n5, v4u &n10, v4u &n16, v4u &n17, std::uint16_t &i1, std::uint16_t &i2, std::uint16_t &i3,
+                                     std::uint16_t &i4, std::uint16_t &i5, std::uint16_t &i6, std::uint16_t &i7, std::uint16_t i8, std::uint16_t &i9, std::uint16_t &i10,
+                                     std::uint16_t &i11, std::uint16_t i12) {
+    using S = VHandStripper<kClip>;
+    if (!vhand_strip_on()) return kStripNotTaken;
+    S s;
+    std::uint32_t strip = i4, near = i5, left = i6, out_guard = i9, out_screen = i10;
+    std::uint16_t in = i7, out = i11;
+    v4u before = n16, edge = n17;             // the vertex before, and the edge that led to it (x, y, z)
+    v4u clips[2] = {v4u{}, v4u{}};            // what the last two vertices were clipped with
+    unsigned seen = 0;
+    bool moved = false;
+    if constexpr (kStart) {
+        const std::uint16_t top = static_cast<std::uint16_t>(vu::top());
+        const v4u tag = vload_ptr(qword(mem, top + 0u));
+        left = tag[0] & 0x7FFFu;
+        if (left < 3) return kStripNotTaken;
+        left -= 2;
+        vstore(r.vf[19], tag);
+        r.i = 0x437F0000u;
+        vstore(r.vf[10], vsplat(0x437F0000u));  // 255
+        n10 = vsplat(0x437F0000u);
+        r.vf[5].w[3] = 0x3F800000u;
+        n5[3] = 0x3F800000u;
+        s.setup(r, mem);
+        in = static_cast<std::uint16_t>(top + 1u);
+        out = static_cast<std::uint16_t>(top + 33u);
+        std::memcpy(qword(mem, out), &tag, 16);
+        ++out;
+        s.transform(in);
+        const std::uint32_t a = s.outcode(v4u{});
+        const v4u first = s.position;
+        clips[0] = s.clip;
+        s.write(out, s.out_xyz);
+        s.transform(static_cast<std::uint16_t>(in + 2u));
+        const std::uint32_t b = s.outcode(v4u{});
+        edge = vsel(edge, vsubd(S::times_one(first), s.position), S::kXYZ);
+        before = s.position;
+        clips[1] = s.clip;
+        s.write(static_cast<std::uint16_t>(out + 3u), s.out_xyz);
+        near = (((a >> 4) & 1u) << 1) | ((b >> 4) & 1u);
+        out_guard = ((a & 12u) ? 2u : 0u) | ((b & 12u) ? 1u : 0u);
+        out_screen = ((a & 3u) ? 2u : 0u) | ((b & 3u) ? 1u : 0u);
+        in = static_cast<std::uint16_t>(in + 4u);
+        out = static_cast<std::uint16_t>(out + 6u);
+        strip = 0;
+        seen = 2;
+    } else {
+        if (left == 0) return kStripNotTaken;
+        s.setup(r, mem);
+    }
+    const auto leave_clip = [&] {
+        for (unsigned k = seen < 2u ? 2u - seen : 0u; k < 2u; ++k) {
+            Reg128 c;
+            vstore(c, clips[k]);
+            r.clip = vclip_value(r, c, r.vf[11].w[3]);
+            r.clip = vclip_value(r, c, r.vf[15].w[3]);
+        }
+    };
+    const auto leave_edges = [&] {
+        n16 = S::times_one(before);
+        n17 = S::times_one(edge);
+        n17[3] = moved ? S::times_one(vshadow(r.vf[18]))[3] : edge[3];
+        vstore(r.vf[16], n16);
+        vstore(r.vf[17], n17);
+    };
+    for (;;) {
+        s.transform(in);
+        const v4u step = vsubd(before, s.position);
+        // z of edge x step: its sign says which way the triangle faces
+        const v4u facing = vmsubd(vmuld(step, vswz<1, 0, 3, 2>(edge)), vswz<1, 0, 3, 2>(step), edge);
+        const std::uint32_t code = s.outcode(facing);
+        const std::uint32_t near_now = ((near << 1) & 7u) | ((code >> 4) & 1u);
+        const std::uint32_t guard_now = ((out_guard << 1) & 7u) | ((code & 12u) ? 1u : 0u);
+        std::uint32_t screen_now = ((out_screen << 1) & 7u) | ((code & 3u) ? 1u : 0u);
+        bool skip = true, stop = false, keep_edge = false;
+        if (near_now) [[unlikely]] {
+            if constexpr (kClip) stop = near_now != 7u && i12 != 0;
+            else {  // the program jumps before it takes the vertex over
+                screen_now &= 6u;
+                keep_edge = true;
+            }
+        } else if ((((code & 32u) + strip) & i8) == 0u) {
+            skip = guard_now != 0u;
+            if constexpr (kClip) stop = skip && screen_now != 7u;
+        }
+        if (stop) [[unlikely]] {  // needs the clipper: the translated code does this vertex from the start
+            leave_clip();
+            leave_edges();
+            i4 = static_cast<std::uint16_t>(strip);
+            i5 = static_cast<std::uint16_t>(near);
+            i6 = static_cast<std::uint16_t>(left);
+            i7 = in;
+            i9 = static_cast<std::uint16_t>(out_guard);
+            i10 = static_cast<std::uint16_t>(out_screen);
+            i11 = out;
+            return kStripStopped;
+        }
+        s.write(out, skip ? (s.out_xyz & v4u{~0u, ~0u, ~0u, 0xFFFFu}) | v4u{0u, 0u, 0u, 0x8000u} : s.out_xyz);
+        near = near_now;
+        out_guard = guard_now;
+        out_screen = screen_now;
+        in = static_cast<std::uint16_t>(in + 2u);
+        out = static_cast<std::uint16_t>(out + 3u);
+        strip = (32u - strip) & 0xFFFFu;
+        clips[0] = clips[1];
+        clips[1] = s.clip;
+        seen += seen < 2u;
+        if (--left == 0) {
+            const v4u product = vmuld(vswz<1, 2, 0, 3>(edge), vswz<2, 0, 1, 3>(step));
+            const v4u cross = vmsubd(product, vswz<1, 2, 0, 3>(step), vswz<2, 0, 1, 3>(edge));
+            leave_clip();
+            vstore(r.vf[3], vsel(s.raw_st, s.st, S::kXY));
+            vstore(r.vf[4], s.raw_colour);
+            vstore(r.vf[5], kClip ? vsel(vload(r.vf[5]), s.raw_light, S::kXYZ) : s.raw_light);
+            vstore(r.vf[6], s.raw_position);
+            vstore(r.vf[8], vflush_mul_value(s.lit, S::kAll));
+            vstore(r.vf[9], s.limited);
+            vstore(r.vf[11], vsel(vload(r.vf[11]), vflush_mul_value(s.clip, S::kAll), S::kXYZ));
+            vstore(r.vf[12], s.out_rgba);
+            vstore(r.vf[13], s.out_st);
+            vstore(r.vf[14], s.out_xyz);
+            vstore(r.vf[18], vsel(vload(r.vf[18]), vflush_mul_value(step, S::kAll), S::kXYZ));
+            vstore(r.vf[20], vsel(s.raw_q, vflush_mul_value(cross, S::kAll), S::kXYZ));
+            vstore(r.acc, vsel(vflush_mul_value(s.base, S::kAll), vflush_mul_value(product, S::kAll), S::kXYZ));
+            if (!keep_edge) {
+                before = s.position;
+                edge = step;
+                moved = true;
+            }
+            leave_edges();
+            if (keep_edge) fl.template push<14u, false>(cross);
+            else fl.template push<15u, false>(n17);
+            i1 = 32;
+            i2 = skip ? static_cast<std::uint16_t>(s.out_xyz[3]) : std::uint16_t{7};
+            i3 = skip ? static_cast<std::uint16_t>(0x8000u | s.out_xyz[3]) : std::uint16_t{0};
+            i4 = static_cast<std::uint16_t>(strip);
+            i5 = static_cast<std::uint16_t>(near);
+            i6 = 0;
+            i7 = in;
+            i9 = static_cast<std::uint16_t>(out_guard);
+            i10 = static_cast<std::uint16_t>(out_screen);
+            i11 = out;
+            return kStripDone;
+        }
+        if (!keep_edge) {
+            before = s.position;
+            edge = step;
+            moved = true;
+        }
+    }
+}
+#endif
+
 }

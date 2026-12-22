@@ -164,3 +164,53 @@ re-uploaded over memory the GPU had drawn into looked unchanged. Found with the 
 `PS2_UPLOAD_SKIP=0` turns it off), which gave Tekken 4's second Kazuya the wrong costume. hw draws now stamp their colour and (with
 z writes) depth pages. Checked on the PC Tekken 4 harness (22 of 22 frames equal to the run without the skip) and on the console.
 Measurements: [fps-strategy.md](fps-strategy.md), section 0 and the Tekken 4 Arena section.
+
+## 2026-12-22: the alpha blend slip in libdeko3d, and the frame recorder
+
+`dkCmdBufBindBlendStates` of the installed libdeko3d writes the colour's destination factor into the alpha's destination register (source:
+`gpu_3d_state.cpp`, `FuncAlphaDst`; disassembly of the installed library: `stp w1, w6, [x4,#20]`). Every blended draw therefore left a wrong
+frame alpha. HCTP keeps its shadows in that alpha: grey boxes with stripes in build 2, blotches in build 1. The same slip imitated on the PC
+(`PS2_GS_HW_DEKO_ALPHA=1`, test only) gives the same picture. `bind_blends()` in wgpu_deko.cpp writes the seven words of the command itself and sends them with
+`dkCmdBufReplayCmds` (never `dkCmdBufBeginCaptureCmds` on a buffer in use: it clears the buffer and its end leaves it without memory; build 3 died there);
+`PS2_DEKO_BLEND_FIX=0` sends the library's own. May also be behind other faults seen only on the console (not checked).
+
+Frame recorder (`deko/deko_frame.hpp`, `record_native()` in gpu.cpp): the frame's list goes straight into the deko3d command buffer, without
+WebGPU-shaped pass objects or a lock per call, and without sending again what is bound already. `PS2_DEKO_NATIVE=0` goes back. Still through
+the old layer: making buffers, images and pipelines, uploads (`wgpuQueueWriteBuffer`), and the last pass that puts the picture on the screen.
+How it was checked: `scripts/deko_mock.sh` builds the PC program with the Switch's renderer code on a stand-in libdeko3d
+(`tests/deko_mock`) that fingerprints the complete state at every draw, dispatch, copy and barrier. Two recorded sessions, 7100 frames each:
+73,561 lists with 812,523 events, all fingerprints equal; library calls 4.09 million before, 1.94 million after. Not measured on the console.
+
+## 2026-12-22: everything goes through the native renderer (build 5)
+
+`deko/deko_frame.hpp` is now the whole interface between gpu.cpp and deko3d: device, memory, images, bindings, programs, frames, read-backs and the screen. gpu.cpp takes it when `native()` says so; `PS2_DEKO_NATIVE=0` (and upstream's `PS2_GPU_HW=1`, `PS2_GPU_BENCH`, `PS2_GPU_PROFILE`) use the WebGPU-shaped functions, which stay in wgpu_deko.cpp for comparison. A WebGPU-shaped function that is called with the native renderer on writes `[deko] old layer: <name>` once: a log must have none.
+- The frame's data (arena, parameter records) is written in place into one of two blocks in turn, not staged and copied. The old copies took 0.23 ms of GPU time a submission (mean of the `[gputime]` lines of `logs/2026-12-22-build2`); that this time is saved is not measured on the console yet.
+- A lock_guard at namespace scope in wgpu_deko.cpp took the renderer's lock at start-up for good, so the thread that makes the mipmap program never got it (its "mipmap draw program" line is missing from the console logs of builds 2 and 4) and a batch waiting for that program would have hung. Removed.
+- Checked with the stand-in library (`scripts/deko_mock.sh`, `scripts/deko_mock_compare.sh`), which now also shows pictures (panel, resize, repeated picture, read-backs), carries out the copies and fingerprints the data the draws read, at the hand-over and again when the fence is waited for: two recorded sessions, 44,185 submissions, 0 lists and 0 data different between native and old, 0 blocks changed or freed while in use, no old-layer call; library calls 4.72 M to 2.49 M. A version broken on purpose (one block, one old call) was reported.
+- The names of the pointer types (WGPUBuffer and so on) and some constants still come from webgpu.h; nothing of WebGPU runs behind them.
+
+## 2026-12-22: shader memory cache after compute, and the entrance lock (build 6)
+
+- libdeko3d turns the global memory cache of shaders on in compute jobs (`sm_global_caching_enable=1`, gpu_compute.cpp), and only `DkInvalidateFlags_Shader` drops it. The renderer dropped only the image and L2 caches after its texture decoding. `after_compute()` now drops both. The stand-in library reports a read after such a job without the drop as STALE: 19 reports with `PS2_DEKO_SHADER_CACHE=0`, 0 with the fix. It was NOT the opponent's broken textures (see build 7).
+- Entrance lock (`ps2::intro`, runtime/src/part.cpp; hooks by `scripts/intro_lock.py`): during entrances every second step leaves out the Draw methods of wrestlers, stage, ring, crowd and particles and shows no new picture. Whole-frame skipping was wrong: fades and a white flash (in `GmDrawType2`) move on inside their Draw. These still run every step.
+  Measured on the PC, recorded sessions, threaded, `PS2_INTRO_LOG=1`: processor time a step in full entrance stretches 5.3-6.3 ms without, 4.2-5.2 ms with the lock (single runs, noise about 0.5 ms). Sound: same length (85.9 s), loudness within a few per cent. Pictures: at most 3.8 of 255 mean difference in session 2's compared moments, from flares and particles; 0 outside entrances. NOT measured on the console.
+- Native against old layer with the lock on, two sessions of 7100 frames: 43,271 submissions, 0 differ, 0 RACE, 0 STALE.
+
+## 2026-12-22: the opponent's textures, the film player, the start (build 7)
+
+- Opponent's broken textures: not the renderer. The game composes each wrestler's skin at one spot of graphics memory and reads it back (256x192 and 64x64, CT32), first one wrestler, then the other. With the VU/GS threads on, `read_image` (gs.cpp, `CachedDownload`) answered the second read with the stored copy of the first. It now may do so only after the same rectangle was read once a frame for 8 frames in a row (`PS2_DOWNLOAD_STREAK`, 0 = the old way). The PC shows the fault after all: recorded session 9, frames 4000-4350, `PS2_THREADS=1`; there `PS2_DOWNLOAD_STREAK=0` brings the noise back, and the fixed picture looks like the one-thread run's and the run's without any fast path. Not confirmed on the console yet.
+- Film player: `motion` and `finish_block` in native_loops.hpp replace the 18 `_rix`/`_ri0`/`_copyRefImage` routines; `scripts/film_motion_test.sh` runs 180,000 random calls against the translated code (memory, scratchpad, cycle budget, saved registers): 0 different; 4-6 times faster a call on the PC. The IPU takes its input in runs instead of 16 bytes at a time. First 1500 frames: all compared pictures the same with `PS2_EE_NATIVE=0`. Busy samples of the emulation thread over the start-up film: 3,864 to 3,300 for the routines alone (one run each; the IPU change not measured separately).
+- Console log of build 6: the start-up film ran at 39 frames a second because `PS2_LOAD_BOOST` puts the GPU at 76 MHz (25.6 ms a submission). The boost is now only for loading: not in films, not where it brings nothing.
+- `PS2_FAST_START=1`: no pacing until the first film or the first sound. The console was 80 % idle in those 14 s. PC, in a window: 753 frames in 0.7 s. Not measured on the console.
+- `--widescreen` in launch.txt fills 1280x720 (checked in a PC window).
+- Recorded sessions, threaded, can part by one frame at the end of an entrance (4104 or 4105 in session 1), also between two runs with the same settings; the pictures then differ although nothing is wrong. Compare up to there, or with two runs of each.
+- GPU in matches at 460 MHz (`[gputime]`, build 6): about 11 ms of 20 a submission, up to 13.3; the last pass (`fs_fast`) 1.0 ms. Hardware targets are native resolution only, so bigger textures alone would change little; room for a better enlargement in the last pass.
+- Native against old layer: 43,271 submissions, 0 differ, 0 RACE, 0 STALE.
+
+## 2026-12-22: every line the game draws (build 8)
+
+- In matches and entrances the game draws 512x512 and then squashes that to 512x256 for the television's fields with one sprite (first shape of the frame, FRAME 2000h, texture at 0, `uv` 0.5,0 or 0.5,1 to 511.5,512). The screen showed the squashed picture with every line twice, so half of the lines were lost. `g_whole` in gpu.cpp: `whole_squash` knows the sprite, `whole_take` copies the drawn picture into the next field's place in `g_scratch` just before it, `present()` and `display()` use it instead of their own copy. Any other shape, upload or copy into the squashed picture drops it. As many pixels are copied as before, so no extra work for the GPU is expected; NOT measured on the console. `PS2_FULL_LINES=0` = as before; the `[present]` log line counts such pictures.
+- `PS2_FULL_LINES=check` compares both pictures of the same moment (two lines mixed against the squashed one): 1,840 pictures of two recorded sessions (frames 3700-5299 and 4600-5399), mean difference 1.44 and 0.96 of 255, worst 2.4. The sprite also shifts columns by up to half a pixel, which the comparison counts. Two separate runs cannot be compared here: camera flashes are random.
+- Menus, films and the 640x256 scenes (drawn one field at a time) have no more lines to show and are unchanged.
+- Native against old layer: 43,260 submissions, 0 differ, 0 RACE, 0 STALE. Seen in a PC window at 1280x720.
+- A sharper enlargement (edge-directed, like AMD FSR 1) was tried on the PC on top (`../experiments/sharper-enlarging`): little gain once all lines are there, and it needs a program the shipped shader table does not have. The renut base (ChanseyIsTheBest/renut_nx_ultimate_base) states 5.07 ms for its FSR and about 0.8 ms (Switch Lite) for sharpening only; those are its numbers, not ours.

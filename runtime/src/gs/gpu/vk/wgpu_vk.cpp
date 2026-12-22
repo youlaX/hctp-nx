@@ -2231,6 +2231,15 @@ void wgpuCommandEncoderCopyTextureToTexture(WGPUCommandEncoder, WGPUTexelCopyTex
     std::fprintf(stderr, "[vulkan] wgpuCommandEncoderCopyTextureToTexture is not supported here (the card path, PS2_GPU_HW)\n");
 }
 
+// HCTP NX: two calls the current renderer makes that this layer did not provide yet (link errors on the Switch).
+WGPUStatus wgpuDeviceGetLimits(WGPUDevice, WGPULimits *) {
+    return WGPUStatus_Error;  // callers fall back to their defaults (max_texture_dim: 8192, within the Tegra X1's limits)
+}
+
+void wgpuCommandEncoderCopyTextureToBuffer(WGPUCommandEncoder, WGPUTexelCopyTextureInfo const *, WGPUTexelCopyBufferInfo const *, WGPUExtent3D const *) {
+    std::fprintf(stderr, "[vulkan] wgpuCommandEncoderCopyTextureToBuffer is not supported here (GPU profiling readback only)\n");
+}
+
 void wgpuRenderPassEncoderSetVertexBuffer(WGPURenderPassEncoder, std::uint32_t, WGPUBuffer, std::uint64_t, std::uint64_t) {
     std::fprintf(stderr, "[vulkan] wgpuRenderPassEncoderSetVertexBuffer is not supported here (the card path, PS2_GPU_HW)\n");
 }

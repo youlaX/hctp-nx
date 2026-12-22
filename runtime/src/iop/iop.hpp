@@ -39,7 +39,15 @@ inline std::uint32_t ram32(std::uint32_t a) {
     return v;
 }
 
-inline void set_ram32(std::uint32_t a, std::uint32_t v) { std::memcpy(ram_ptr(a), &v, 4); }
+// Whoever writes IOP memory other than the interpreter's own stores says so here: when the bytes hold code the interpreter keeps, it
+// checks its blocks against memory again (cpu.cpp, g_epoch). PS2_IOP_RECHECK=1 checks them after every call as before; =test keeps
+// the new way and reports any change of code that nobody told of.
+void ram_written(std::uint32_t a, std::uint64_t bytes);
+
+inline void set_ram32(std::uint32_t a, std::uint32_t v) {
+    std::memcpy(ram_ptr(a), &v, 4);
+    ram_written(a, 4);
+}
 
 inline std::string ram_string(std::uint32_t a, std::size_t limit = 256) {
     std::string s;

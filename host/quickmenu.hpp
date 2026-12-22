@@ -62,6 +62,8 @@ public:
     void draw(int window_width, int window_height, const Values &values, Picture &out);
     // A small panel with one line of text at the top of the window (for a few seconds after the menu is closed: "Saved", "Loaded")
     static void draw_note(int window_width, int window_height, const std::string &text, Picture &out);
+    // the frame counter (PS2_SHOW_FPS=1), in the top left corner: green at `full` pictures a second, yellow a little below, red under 80 %
+    static void draw_fps(int window_height, int fps, int full, Picture &out);
 
 private:
     bool open_ = false;

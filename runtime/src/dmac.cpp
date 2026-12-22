@@ -626,6 +626,42 @@ void resume(int ch) {
     run_chain(ch);
 }
 
+std::size_t ipu_pull_run(std::uint8_t *qwords, std::size_t count) {
+    Channel &c = g_ch[4];
+    if (!(c.chcr & 0x100u) || c.qwc < 2 || static_cast<std::uint64_t>(c.madr) + c.qwc * 16ull > kRamSize) return 0;
+    const std::size_t n = std::min<std::size_t>(count, c.qwc - 1);
+    std::memcpy(qwords, g_ram + (c.madr & (kRamSize - 16)), n * 16);
+    c.madr += static_cast<std::uint32_t>(n * 16);
+    c.qwc -= static_cast<std::uint32_t>(n);
+    return n;
+}
+
+// `in` bytes wait in main memory for the IPU and there is room for `out` bytes of what it makes, both channels at work on more than that
+// (so that neither of them ends here: ends stay with ipu_pull and ipu_push_many). Then the two below may be called, once each.
+bool ipu_room(std::size_t in, std::size_t out) {
+    const Channel &a = g_ch[4], &b = g_ch[3];
+    return (a.chcr & 0x100u) && a.qwc > in / 16 && static_cast<std::uint64_t>(a.madr) + in <= kRamSize && (b.chcr & 0x100u) && b.qwc > out / 16 &&
+           !g_watch_on && !(g_ctrl & 0xF0u) && static_cast<std::uint64_t>(b.madr) + out <= kRamSize;
+}
+
+const std::uint8_t *ipu_pull_direct(std::size_t bytes) {
+    Channel &c = g_ch[4];
+    const std::uint32_t n = static_cast<std::uint32_t>(bytes / 16);
+    const std::uint8_t *const at = g_ram + (c.madr & (kRamSize - 16));
+    c.madr += static_cast<std::uint32_t>(bytes);
+    c.qwc -= n;
+    return at;
+}
+
+std::uint8_t *ipu_push_direct(std::size_t bytes) {
+    Channel &c = g_ch[3];
+    const std::uint32_t n = static_cast<std::uint32_t>(bytes / 16);
+    std::uint8_t *const at = g_ram + (c.madr & (kRamSize - 16));
+    c.madr += static_cast<std::uint32_t>(bytes);
+    c.qwc -= n;
+    return at;
+}
+
 bool ipu_pull(std::uint8_t *qword) {
     Channel &c = g_ch[4];
     if (!(c.chcr & 0x100u)) return false;
@@ -698,6 +734,12 @@ std::size_t ipu_push_many(const std::uint8_t *qwords, std::size_t count) {
         const std::size_t n = std::min<std::size_t>(count - done, c.qwc);
         if (!g_watch_on && static_cast<std::uint64_t>(c.madr) + n * 16 <= kRamSize) {
             std::memcpy(g_ram + (c.madr & (kRamSize - 16)), qwords + done * 16, n * 16);
+            c.madr += static_cast<std::uint32_t>(n * 16);
+            c.qwc -= static_cast<std::uint32_t>(n);
+            done += n;
+            if (!c.qwc) finish(3);
+        } else if (!g_watch_on && (c.madr & 0x80000000u) && !(c.madr & 15u) && (c.madr & (kScratchpadSize - 1)) + n * 16 <= kScratchpadSize) {
+            std::memcpy(g_spr + (c.madr & (kScratchpadSize - 1)), qwords + done * 16, n * 16);
             c.madr += static_cast<std::uint32_t>(n * 16);
             c.qwc -= static_cast<std::uint32_t>(n);
             done += n;

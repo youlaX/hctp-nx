@@ -173,6 +173,7 @@ int g_sharp_now = 1, g_sharp_next = 1;
 bool g_sharp_locked = false;
 // A short note drawn over the picture for a moment after the menu is closed ("Saved", "Loaded"): the menu asked for a quick save or load
 bool g_note_wanted = false;  // a save or load was asked by the menu: the next message about it is shown over the picture
+int g_fps_shown = -1;     // PS2_SHOW_FPS=1: the number in the corner, -1 when there is none
 std::string g_note_text;  // not empty while the note is up
 Uint32 g_note_until = 0;
 bool g_overlay_on = false;  // g_menu_picture is laid over the game's picture (the menu, or the note)
@@ -946,7 +947,7 @@ void window_pixels(int &w, int &h) {
 // Makes the panel (the menu, or the note after it) for the window's size and hands it to the one who draws (or takes it away).
 void menu_paint(bool show_again = true) {
     if (show_again) g_menu_redraw = true;
-    g_overlay_on = g_menu.is_open() || !g_note_text.empty();
+    g_overlay_on = g_menu.is_open() || !g_note_text.empty() || g_fps_shown >= 0;
     if (!g_overlay_on) {
 #ifdef PS2_GPU
         if (g_gpu_present) ps2::gs::gpu::set_overlay(nullptr, 0, 0, 0, 0);
@@ -971,6 +972,8 @@ void menu_paint(bool show_again = true) {
             v.key_note = g_key_note;
         }
         g_menu.draw(w, h, v, g_menu_picture);
+    } else if (g_note_text.empty()) {
+        quickmenu::Menu::draw_fps(h, g_fps_shown, ps2::g_options.pal ? 50 : 60, g_menu_picture);
     } else {
         quickmenu::Menu::draw_note(w, h, g_note_text, g_menu_picture);
     }
@@ -1496,9 +1499,30 @@ void wait_until(std::uint64_t target) {
     }
 }
 
+// PS2_FAST_START=1: from the start to the first film the game only checks the memory card and loads, mostly waiting on its own timers and
+// the disc's (WWE SmackDown! Here Comes the Pain: about 14 s, the console 80 % idle). Until the first film begins or the first sound is
+// heard it runs as fast as it can, and its silence is not played.
+bool &fast_start() {  // read at the first use: launch.txt's settings are not there yet when the program's globals are made
+    static bool on = ps2::os::env("PS2_FAST_START") == "1";
+    return on;
+}
+bool rushing() {
+    if (!fast_start()) return false;
+    static const double started = audio_seconds();
+    if (!ps2::movie_commands() && ps2::frames_run() < 3000) return true;
+    fast_start() = false;
+    std::fprintf(stderr, "[pace] the fast start ends at frame %llu, after %.1f s\n", static_cast<unsigned long long>(ps2::frames_run()), audio_seconds() - started);
+    return false;
+}
+
 void pace() {
     ps2::part::Scope mark(ps2::part::kWaitSound);
     if (no_limit()) return;
+    if (rushing()) {
+        if (g_audio) g_pipe->frame(audio_seconds());
+        g_last = 0;
+        return;
+    }
     static bool stuck = false;  // the device took no sound for a second; the clock paces the game until it takes some again
     if (g_audio && !audio_paced() && !stuck) {
         g_pipe->frame(audio_seconds());
@@ -1507,8 +1531,14 @@ void pace() {
         const double steer = std::clamp((g_pipe->queued_ms() - kSteerMs) / kSteerMs * 0.02, -0.01, 0.01);
         const auto period = static_cast<std::uint64_t>(frequency / (ps2::g_options.pal ? 50.0 : 60000.0 / 1001.0) * (1.0 + steer));
         const std::uint64_t now = SDL_GetPerformanceCounter();
-        // more than two frames behind (a load, a hold): start counting again from now rather than rushing to catch up
-        if (g_last && now < g_last + 2 * period) {
+        // more than two frames behind (a load, a hold): start counting again from now rather than rushing to catch up. A film's work comes
+        // in lumps, a whole picture in one frame and nothing in the next: there up to five frames are made good, or every lump would
+        // lose its time for ever and the film would run slow although the light frames wait.
+        static std::uint64_t decoded = 0;
+        static int film = 0;
+        if (const std::uint64_t d = ps2::movie_commands(); d != decoded) decoded = d, film = 5;
+        else if (film) --film;
+        if (g_last && now < g_last + (film ? 6 : 2) * period) {
             g_last += period;
             wait_until(g_last);
         } else {
@@ -1587,7 +1617,26 @@ double resident_mb() {
 #endif
 }
 
+// PS2_SHOW_FPS=1: twice a second, how many of the console's frames went by per second (50 is full speed for a European game)
+void count_fps() {
+    static const bool on = ps2::os::env("PS2_SHOW_FPS") == "1";
+    if (!on) return;
+    static std::uint64_t start = SDL_GetPerformanceCounter();
+    static int frames = 0;
+    ++frames;
+    const std::uint64_t now = SDL_GetPerformanceCounter();
+    const double seconds = static_cast<double>(now - start) / static_cast<double>(SDL_GetPerformanceFrequency());
+    if (seconds < 0.5) return;
+    const int fps = static_cast<int>(frames / seconds + 0.5);
+    start = now;
+    frames = 0;
+    if (fps == g_fps_shown) return;
+    g_fps_shown = fps;
+    if (!g_menu.is_open() && g_note_text.empty()) menu_paint(false);
+}
+
 void show_speed() {
+    count_fps();
     static std::uint64_t start = 0, frames = 0;
     static double cpu_start = 0.0, gpu_start = 0.0;
     const std::uint64_t now = SDL_GetPerformanceCounter();
@@ -1838,6 +1887,12 @@ void mix_beep(std::int16_t *samples, std::size_t frames) {
 
 // The sound chip's batches of 32 frames arrive here on the emulation thread.
 void queue_audio(const std::int16_t *samples, std::size_t frames) {
+    if (fast_start()) {  // the emulation thread's, as pace()
+        const bool silent = std::all_of(samples, samples + frames * 2, [](std::int16_t v) { return v > -8 && v < 8; });
+        if (silent) return;
+        fast_start() = false;
+        std::fprintf(stderr, "[pace] the fast start ends at frame %llu: the first sound\n", static_cast<unsigned long long>(ps2::frames_run()));
+    }
     const double now = audio_seconds();
     pushlog().add(0, static_cast<int>(frames), now);
     g_pipe->push(samples, frames, now);
@@ -2151,6 +2206,9 @@ int run_window(const std::function<int()> &emulate) {
         return result;
     }
     ps2::g_options.on_vblank = [] {
+#ifdef __SWITCH__
+        switch_clock_load_boost();
+#endif
         const auto t0 = WaitLog::Clock::now();
         ps2::post_present();
         const auto t1 = WaitLog::Clock::now();

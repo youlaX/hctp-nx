@@ -1,6 +1,8 @@
 #include "iop.hpp"
 #include "kernel.hpp"
 
+#include <ps2/system.hpp>
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -168,7 +170,8 @@ static_assert(sizeof(BlockOp) == 8);
 struct BlockHead {
     std::uint64_t epoch;         // g_epoch when its words were last found equal to RAM
     std::uint32_t p;             // physical byte offset in RAM of the first word
-    std::uint16_t n;             // instructions (0: the first one cannot be in a block, it runs one by one)
+    std::uint8_t n;              // instructions, at most kMaxBlock (0: the first one cannot be in a block, it runs one by one)
+    std::uint8_t native;         // the hand-written loop that starts here (kNative index + 1), 0 = none
     std::uint16_t words;         // words kept to check (n, or 1 for an empty block)
     std::uint32_t succ_pc[2];    // the last block that followed it: on falling through [0] or on a jump [1], by virtual pc ...
     std::uint32_t succ_at[2];    // ... and its arena index (0: none)
@@ -182,14 +185,24 @@ constexpr std::size_t kMaxArena = 1u << 22;  // 32 MB; then every block is dropp
 std::uint32_t g_block_at[kRamSize / 4];  // arena index of the block that starts at that word, 0 = none yet
 std::vector<BlockOp> g_arena(1);         // index 0 is never a block
 std::uint32_t g_generation = 0;          // goes up when the arena is dropped
-// A block's words are compared with RAM only when RAM may have changed since the last time: g_epoch goes up when the interpreter is
-// entered, after every call out of it (whatever that call wrote), and when one of its own stores writes into a 64-byte line that
-// holds a block (g_code_lines, set when a block is built). While g_epoch stays the same, nothing has written a block's words.
+// A block's words are compared with RAM only when RAM may have changed since the last time: g_epoch goes up when one of the
+// interpreter's own stores, or anybody else's (ram_written), writes into a 64-byte line that holds a block (g_code_lines, set when a
+// block is built). While g_epoch stays the same, nothing has written a block's words. It used to go up after every call out of the
+// interpreter as well: in a match of Here Comes the Pain that made every block compare its words each time it ran, 190 000 words a frame.
 std::uint64_t g_epoch = 1;
 std::uint64_t g_code_lines[kRamSize / 64 / 64];
 inline bool code_line(std::uint32_t q) { return (g_code_lines[q >> 12] >> ((q >> 6) & 63u)) & 1u; }
 
 inline BlockHead &head(std::uint32_t at) { return *reinterpret_cast<BlockHead *>(g_arena.data() + at); }
+
+enum Recheck { kTold, kAlways, kTest };
+const Recheck g_recheck = [] {
+    const char *e = std::getenv("PS2_IOP_RECHECK");
+    return !e || !*e || *e == '0' ? kTold : *e == 't' ? kTest : kAlways;
+}();
+inline void called_out() {
+    if (g_recheck == kAlways) [[unlikely]] ++g_epoch;
+}
 
 bool in_block(std::uint8_t op) { return op != kSyscall && op != kBreak && op != kCop0 && op != kHle && op != kBad; }
 bool ends_block(std::uint8_t op) { return (op >= kJr && op <= kJalr) || (op >= kRegimm && op <= kBgtz); }
@@ -199,6 +212,196 @@ void drop_blocks() {
     std::memset(g_code_lines, 0, sizeof g_code_lines);
     g_arena.resize(1);
     ++g_generation;
+}
+
+// Hand-written loops. The sound driver of Here Comes the Pain mixes its effects on this processor, sample by sample: these six loops
+// were more than half of all the instructions the IOP runs in a match. Each is recognised by a hash of its own code (jumps taken
+// relative, so it may be loaded anywhere) and run natively, whole turns at a time, as long as the budget covers them. What it leaves in
+// registers and memory and what it takes from the budget is exactly what the instructions do, so nothing else can tell the difference.
+// A turn that touches anything but plain memory, or where source and target overlap, is left to the interpreter. PS2_IOP_NATIVE=0: off.
+enum NativeLoop { kMixClear, kMixAdd, kMixScale, kMixClip, kHalfRate, kHalfRateTail, kNativeLoops };
+struct NativeCode {
+    std::uint32_t first, words;  // the first instruction and the length
+    std::uint64_t hash;
+    std::uint32_t p = ~0u;               // where it was found
+    std::vector<std::uint32_t> code{};   // its words there
+};
+NativeCode g_native[kNativeLoops] = {
+    {0xAC800000u, 35, 0x93D42619A3B453B0u}, {0x84A30000u, 99, 0x0C5113734F6C3BC0u}, {0x84A20000u, 163, 0xA82CCCCEE72EEDA6u},
+    {0x8C850000u, 21, 0x55200FB69C004DBFu}, {0x84A20000u, 178, 0x27BC07AE85D06ECBu}, {0x84A20000u, 13, 0xCBE232D88337F6AEu},
+};
+
+std::uint8_t find_native(std::uint32_t p) {
+    static const bool on = !(std::getenv("PS2_IOP_NATIVE") && std::getenv("PS2_IOP_NATIVE")[0] == '0');
+    if (!on) return 0;
+    const std::uint32_t first = ram32(p);
+    for (unsigned k = 0; k < kNativeLoops; ++k) {
+        NativeCode &c = g_native[k];
+        if (c.first != first || p + c.words * 4 > kRamSize) continue;
+        std::uint64_t hash = 0xCBF29CE484222325u;
+        for (std::uint32_t at = p; at < p + c.words * 4; at += 4) {
+            std::uint32_t w = ram32(at);
+            if (w >> 26 == 2) w = 0x08000000u | ((((w & 0x03FFFFFFu) << 2) - at) & 0x03FFFFFFu);
+            hash = (hash ^ w) * 0x100000001B3u;
+        }
+        if (hash != c.hash) continue;
+        c.p = p;
+        c.code.resize(c.words);
+        std::memcpy(c.code.data(), g_ram + p, c.words * 4);
+        return static_cast<std::uint8_t>(k + 1);
+    }
+    return 0;
+}
+
+// `bytes` of plain memory from the address on, or null
+inline std::uint8_t *plain(std::uint32_t address, std::uint32_t bytes) {
+    const std::uint32_t p = phys(address), q = p & (kRamSize - 1);
+    return p < 0x00800000u && q + bytes <= kRamSize ? g_ram + q : nullptr;
+}
+// the same for a target: nothing there may be code the interpreter keeps, or watched
+inline std::uint8_t *target(std::uint32_t address, std::uint32_t bytes) {
+    std::uint8_t *const m = g_watch_hi ? nullptr : plain(address, bytes);
+    if (!m || !bytes) return nullptr;
+    const auto q = static_cast<std::uint32_t>(m - g_ram);
+    for (std::uint32_t line = q & ~63u; line < q + bytes; line += 64)
+        if (code_line(line)) return nullptr;
+    return m;
+}
+inline bool apart(const std::uint8_t *a, std::uint32_t an, const std::uint8_t *b, std::uint32_t bn) { return a + an <= b || b + bn <= a; }
+
+// Runs whole turns of loop k from its start; false when it did nothing. `finished`: the loop ended (the pc goes on behind it).
+bool run_native(unsigned k, std::uint32_t *r, Cpu &c, std::int64_t &budget, bool &finished) {
+    enum { v0 = 2, v1, a0, a1, a2, a3, t0, t1, t5 = 13 };
+    const NativeCode &code = g_native[k];
+    const auto turns = [&](std::uint32_t left) { return static_cast<std::uint32_t>(std::min<std::int64_t>(left, budget / code.words)); };
+    // count up to 16 in register `reg`, tested after each turn
+    const auto left16 = [&](unsigned reg) { return r[reg] < 16 ? 16 - r[reg] : 1u; };
+    switch (k) {
+    case kMixClear: {
+        const std::uint32_t n = turns(left16(v1));
+        std::uint8_t *const to = target(r[a0], n * 64);
+        if (!to) return false;
+        std::memset(to, 0, n * 64);
+        r[a0] += n * 64;
+        r[v1] += n;
+        finished = r[v1] >= 16;
+        r[v0] = !finished;
+        budget -= static_cast<std::int64_t>(n) * code.words;
+        return true;
+    }
+    case kMixAdd: {
+        const std::uint32_t n = turns(left16(a2)), samples = n * 16;
+        std::uint8_t *const to = target(r[a0], samples * 4), *const from = plain(r[a1], samples * 2);
+        if (!to || !from || ((r[a0] & 3u) | (r[a1] & 1u)) || !apart(to, samples * 4, from, samples * 2)) return false;
+        auto *__restrict sum = reinterpret_cast<std::uint32_t *>(to);
+        const auto *__restrict in = reinterpret_cast<const std::int16_t *>(from);
+        for (std::uint32_t i = 0; i < samples; ++i) sum[i] += static_cast<std::uint32_t>(static_cast<std::int32_t>(in[i]));
+        r[v1] = static_cast<std::uint32_t>(static_cast<std::int32_t>(in[samples - 1]));
+        r[a0] += samples * 4;
+        r[a1] += samples * 2;
+        r[a2] += n;
+        finished = r[a2] >= 16;
+        r[v0] = !finished;
+        budget -= static_cast<std::int64_t>(n) * code.words;
+        return true;
+    }
+    case kMixScale: {
+        const std::uint32_t n = turns(left16(a3)), samples = n * 16;
+        std::uint8_t *const to = target(r[a0], samples * 4), *const from = plain(r[a1], samples * 2);
+        if (!to || !from || ((r[a0] & 3u) | (r[a1] & 1u)) || !apart(to, samples * 4, from, samples * 2)) return false;
+        auto *__restrict sum = reinterpret_cast<std::uint32_t *>(to);
+        const auto *__restrict in = reinterpret_cast<const std::int16_t *>(from);
+        const std::uint32_t volume = r[a2];
+        for (std::uint32_t i = 0; i < samples; ++i)
+            sum[i] += static_cast<std::uint32_t>(static_cast<std::int32_t>(static_cast<std::uint32_t>(static_cast<std::int32_t>(in[i])) * volume) >> 8);
+        const std::int64_t last = static_cast<std::int64_t>(in[samples - 1]) * static_cast<std::int32_t>(volume);
+        c.lo = static_cast<std::uint32_t>(last);
+        c.hi = static_cast<std::uint32_t>(static_cast<std::uint64_t>(last) >> 32);
+        r[t0] = c.lo;
+        r[v1] = static_cast<std::uint32_t>(static_cast<std::int32_t>(c.lo) >> 8);
+        r[a0] += samples * 4;
+        r[a1] += samples * 2;
+        r[a3] += n;
+        finished = r[a3] >= 16;
+        r[v0] = !finished;
+        budget -= static_cast<std::int64_t>(n) * code.words;
+        return true;
+    }
+    case kMixClip: {  // 32-bit sums to 16 bits, in place: the target never runs ahead of the source
+        if (r[a3] != 32767u || r[t0] != 0xFFFF8001u || budget < 16) return false;
+        const std::uint32_t left = r[a2] < 256 ? 256 - r[a2] : 1u;
+        std::uint8_t *const to = target(r[v1], left * 2);
+        const std::uint8_t *const from = plain(r[a0], left * 4);
+        if (!to || !from || (to > from && !apart(to, left * 2, from, left * 4))) return false;
+        std::uint32_t i = 0;
+        std::int32_t v = 0;
+        while (i < left && budget >= 16) {
+            if (left - i >= 8 && budget >= 8 * 16) {  // eight that need no clipping: the usual case
+                std::int32_t in[8];
+                std::int16_t out[8];
+                std::memcpy(in, from + i * 4, sizeof in);
+                std::uint32_t high = 0;
+                for (int j = 0; j < 8; ++j) high |= static_cast<std::uint32_t>(in[j] > 32767) | static_cast<std::uint32_t>(in[j] < -32767);
+                if (!high) {
+                    for (int j = 0; j < 8; ++j) out[j] = static_cast<std::int16_t>(in[j]);
+                    std::memcpy(to + i * 2, out, sizeof out);
+                    v = in[7];
+                    i += 8;
+                    budget -= 8 * 16;
+                    continue;
+                }
+            }
+            std::memcpy(&v, from + i * 4, 4);
+            const auto out = static_cast<std::int16_t>(v > 32767 ? 32767 : v < -32767 ? -32767 : v);
+            budget -= v > 32767 ? 13 : v < -32767 ? 14 : 16;  // the three ways through the loop
+            std::memcpy(to + i * 2, &out, 2);
+            ++i;
+        }
+        r[a1] = static_cast<std::uint32_t>(v);
+        r[a0] += i * 4;
+        r[v1] += i * 2;
+        r[a2] += i;
+        finished = r[a2] >= 256;
+        r[v0] = !finished;
+        return true;
+    }
+    case kHalfRate:
+    case kHalfRateTail: {  // twice the samples: between every two the middle of them
+        std::uint32_t n, pairs;
+        if (k == kHalfRate) {
+            n = turns(static_cast<std::int32_t>(r[t1]) > 0 ? r[t1] : 1u);
+            pairs = n * 16;
+        } else {
+            const std::uint32_t bytes = r[t5] - r[a1];
+            if (!bytes || (bytes & 1u) || bytes > 0x10000u) return false;
+            n = turns(bytes / 2);
+            pairs = n;
+        }
+        std::uint8_t *const to = target(r[a3], pairs * 4), *const from = plain(r[a1], pairs * 2);
+        if (!to || !from || ((r[a3] | r[a1]) & 1u) || !apart(to, pairs * 4, from, pairs * 2)) return false;
+        auto *__restrict out = reinterpret_cast<std::int16_t *>(to);
+        const auto *__restrict in = reinterpret_cast<const std::int16_t *>(from);
+        out[0] = static_cast<std::int16_t>(static_cast<std::int32_t>(r[t0] + static_cast<std::uint32_t>(static_cast<std::int32_t>(in[0]))) >> 1);
+        out[1] = in[0];
+        for (std::uint32_t i = 1; i < pairs; ++i) {
+            out[i * 2] = static_cast<std::int16_t>((in[i - 1] + in[i]) >> 1);
+            out[i * 2 + 1] = in[i];
+        }
+        const std::int32_t last = in[pairs - 1];
+        r[t0] = static_cast<std::uint32_t>(last);
+        r[v1] = static_cast<std::uint16_t>(last);
+        r[v0] = r[v1] << 16;
+        r[a1] += pairs * 2;
+        r[a3] += pairs * 4;
+        if (k == kHalfRate) {
+            r[t1] -= n;
+            finished = static_cast<std::int32_t>(r[t1]) <= 0;
+        } else finished = r[a1] == r[t5];
+        budget -= static_cast<std::int64_t>(n) * code.words;
+        return true;
+    }
+    default: return false;
+    }
 }
 
 // builds the block that starts at the physical byte offset p (below kRamSize, word aligned) and returns its arena index; `code` maps
@@ -221,7 +424,7 @@ std::uint32_t build_block(std::uint32_t p, const std::int16_t *code) {
     }
     const auto at = static_cast<std::uint32_t>(g_arena.size());
     g_arena.resize(at + kHeadOps + n + 1);
-    head(at) = BlockHead{g_epoch, p, static_cast<std::uint16_t>(n), static_cast<std::uint16_t>(n ? n : 1), {0, 0}, {0, 0}};
+    head(at) = BlockHead{g_epoch, p, static_cast<std::uint8_t>(n), find_native(p), static_cast<std::uint16_t>(n ? n : 1), {0, 0}, {0, 0}};
     BlockOp *ops = g_arena.data() + at + kHeadOps;
     for (unsigned i = 0; i < n; ++i) {
         const std::uint32_t w = ram32(p + i * 4);
@@ -247,6 +450,53 @@ inline bool block_valid(std::uint32_t at) {
     return diff == 0;
 }
 
+}
+
+// PS2_IOP_HOT=<frame>: from that frame on, how many instructions each block ran and how often; the biggest at the end of the run
+struct Hot {
+    std::uint64_t from = 0;
+    std::vector<std::uint64_t> count;
+    Hot() {
+        const char *e = std::getenv("PS2_IOP_HOT");
+        if (e) from = std::strtoull(e, nullptr, 10), count.assign(kRamSize / 4, 0);
+    }
+    ~Hot() {
+        if (const char *file = std::getenv("PS2_IOP_DUMP"); file && !count.empty())
+            if (std::FILE *f = std::fopen(file, "wb")) std::fwrite(g_ram, 1, kRamSize, f), std::fclose(f);
+        std::uint64_t all = 0;
+        for (const std::uint64_t n : count) all += n;
+        for (int i = 0; i < 40 && all; ++i) {
+            const auto it = std::max_element(count.begin(), count.end());
+            if (!*it) break;
+            const auto p = static_cast<std::uint32_t>((it - count.begin()) * 4);
+            const std::uint32_t at = g_block_at[p >> 2], n = at ? head(at).n : 0;
+            std::fprintf(stderr, "[iop-hot] %06X %5.2f %% ran %llu times, %u instructions:", p, 100.0 * static_cast<double>(*it) / static_cast<double>(all), static_cast<unsigned long long>(n ? *it / n : 0), n);
+            for (std::uint32_t k = 0; k < n; ++k) std::fprintf(stderr, " %08X", ram32(p + k * 4));
+            std::fputc('\n', stderr);
+            *it = 0;
+        }
+    }
+};
+Hot g_hot;
+
+void missed_write(std::uint32_t p) {
+    static int told = 0;
+    if (told++ < 50) std::fprintf(stderr, "[iop] PS2_IOP_RECHECK=test: the code at 0x%06X changed and nobody told the interpreter\n", p);
+}
+
+void ram_written(std::uint32_t a, std::uint64_t bytes) {
+    if (!bytes) return;
+    const std::uint32_t from = phys(a) & (kRamSize - 1);
+    if (bytes >= kRamSize) {
+        ++g_epoch;
+        return;
+    }
+    const std::uint32_t lines = static_cast<std::uint32_t>(((from & 63u) + bytes + 63u) / 64u);
+    for (std::uint32_t i = 0, line = from & ~63u; i < lines; ++i, line = (line + 64u) & (kRamSize - 1))
+        if (code_line(line)) {
+            ++g_epoch;
+            return;
+        }
 }
 
 // The one-by-one loop is threaded: every operation ends in its own copy of "next instruction" (DISPATCH) and jumps straight to the
@@ -286,7 +536,7 @@ void execute(Cpu &c, std::int64_t &budget_out) {
         return off;
     }();
     const char *const block_code = static_cast<const char *>(kBlockCode[0]);
-    ++g_epoch;  // anything may have written RAM since the last call
+    called_out();
     std::int64_t budget = budget_out;
     std::uint32_t next = c.pc, after = c.npc;  // c.pc and c.npc
     std::uint32_t *const r = c.r;
@@ -299,7 +549,7 @@ void execute(Cpu &c, std::int64_t &budget_out) {
     std::uint32_t cur_at = 0, from_at = 0, from_slot = 0, from_generation = 0, at = 0;
 
 #define SAVE() (c.pc = next, c.npc = after)
-#define LOAD() (next = c.pc, after = c.npc, ++g_epoch)  // after every call out of the interpreter
+#define LOAD() (next = c.pc, after = c.npc, called_out())  // after every call out of the interpreter
 #define LEAVE()                                                                                                                  \
     do {                                                                                                                         \
         SAVE();                                                                                                                  \
@@ -389,6 +639,7 @@ block: {
     at = g_block_at[q >> 2];
     if (at) [[likely]] {
         BlockHead &h = head(at);
+        if (g_recheck == kTest && h.epoch == g_epoch && !block_valid(at)) [[unlikely]] missed_write(h.p), ++g_epoch;
         if (h.epoch != g_epoch) [[unlikely]] {
             if (block_valid(at)) h.epoch = g_epoch;
             else at = build_block(q, kBlockOff.data());
@@ -406,8 +657,19 @@ block: {
 enter: {
     const BlockHead &h = head(at);
     if (h.n == 0 || budget < h.n) goto step;
+    if (h.native) [[unlikely]] {
+        const NativeCode &code = g_native[h.native - 1];
+        bool finished = false;
+        if (code.p == h.p && budget >= code.words && std::memcmp(g_ram + h.p, code.code.data(), code.words * 4) == 0 && run_native(h.native - 1u, r, c, budget, finished)) {
+            if (finished) next += code.words * 4;
+            after = next + 4;
+            from_at = 0;
+            goto block;
+        }
+    }
     budget -= h.n;
     bn = h.n;
+    if (!g_hot.count.empty() && frames_run() >= g_hot.from) [[unlikely]] g_hot.count[h.p >> 2] += h.n;
     base = next;
     bnext = next + bn * 4;
     bp = h.p;
@@ -577,6 +839,7 @@ b_end: {
     if (h.succ_pc[slot] == bnext && h.succ_at[slot]) {
         at = h.succ_at[slot];
         BlockHead &s = head(at);
+        if (g_recheck == kTest && s.epoch == g_epoch && !block_valid(at)) [[unlikely]] missed_write(s.p), ++g_epoch;
         if (s.epoch == g_epoch) [[likely]] goto enter;
         if (block_valid(at)) {
             s.epoch = g_epoch;

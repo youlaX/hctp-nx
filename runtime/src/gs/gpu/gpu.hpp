@@ -40,6 +40,12 @@ void wait_idle();
 void download(std::uint8_t *memory, std::uint32_t offset = 0, std::uint32_t bytes = kMemorySize);
 bool download_async(std::uint8_t *memory, std::uint32_t offset, std::uint32_t bytes, std::uint32_t serial);
 bool finish_download(std::uint32_t serial);
+// A copy of a part of graphics memory as it is at this point of the drawing, that nobody waits for: probe asks for one (drawing thread,
+// one for each `frame`), probe_read takes a few pixels of `size` bytes out of the newest one that has come in (any thread). False when
+// there is none of this range from `frame` - `oldest` or later. probe_supported: the hardware path at the console's own resolution.
+bool probe_supported();
+void probe(std::uint32_t offset, std::uint32_t bytes, std::uint32_t frame);
+bool probe_read(std::uint32_t offset, std::uint32_t frame, std::uint32_t oldest, const std::uint32_t *addresses, std::uint32_t count, std::uint32_t size, std::uint8_t *out);
 // The depth round trip: trip_save copies graphics memory offset..offset+bytes (every sample) into one of
 // kTripSlots copies, trip_restore puts it back in place of the upload under way (false, and nothing done, unless that upload has had
 // no data yet), trip_read gives the copy's bytes as a download would have. trip_supported: the compute path only, not PS2_GPU_HW.

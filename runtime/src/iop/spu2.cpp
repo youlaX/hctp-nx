@@ -1241,6 +1241,7 @@ void dma(int core, std::uint32_t madr, std::uint32_t words, bool to_spu, int cha
         if (to_spu) std::memcpy(spu, iop, 2);
         else std::memcpy(iop, spu, 2);
     }
+    if (!to_spu) ram_written(madr, std::uint64_t{halfwords} * 2);
     k.tsa = (k.tsa + halfwords) & kRamMask;
     if (to_spu) {
         bump(bucket().upload_bytes[core], words * 4);

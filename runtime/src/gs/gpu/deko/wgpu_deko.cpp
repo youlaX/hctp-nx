@@ -1,7 +1,8 @@
 // The part of the WebGPU C API (webgpu.h, wgpu.h) that runtime/src/gs/gpu/gpu.cpp uses, written on deko3d, so the graphics chip's
 // drawing program runs without Vulkan, NVK, EGL or SDL's window in the way: deko3d is the console's own GPU driver API.
 //
-// gpu.cpp does not change; only the API under it. This is the deko3d counterpart of gpu/vk/wgpu_vk.cpp and stands on deko_gpu.cpp
+// The renderer itself is the native part at the end of this file (deko_frame.hpp), which gpu.cpp calls; the WebGPU-shaped functions before it
+// are what it grew out of, kept to compare against (PS2_DEKO_NATIVE=0). They are the deko3d counterpart of gpu/vk/wgpu_vk.cpp and stands on deko_gpu.cpp
 // (device, queue, memory, images, the swap chain on the console's window) and dksh_table.cpp (the programs uam compiled).
 //
 // Where it differs from the Vulkan version, and why:
@@ -12,13 +13,13 @@
 //  - Shaders are deko3d shader modules from scripts/wgsl_dksh.py, found by entry point name. Nothing is compiled at run time.
 //
 // The slice this file is at: objects, device and queue, buffers, textures, surface and present, the command encoder and submission, and
-// the render pass's clear, viewport and scissor. Pipelines, bind group bindings, dispatch and draw are declared and log that they are not
-// done yet — the next slice puts them on deko3d commands.
+// the render pass, pipelines, bindings, dispatch and draw; then the native renderer.
 
 #include <deko3d.hpp>
 #include <pthread.h>
 #include <switch.h>
 
+#include "deko_frame.hpp"
 #include "deko_gpu.hpp"
 #include "dksh.hpp"
 
@@ -43,6 +44,18 @@ namespace {
 // One lock for the whole shim, as the Vulkan one has: gpu.cpp submits the frame from the emulation thread and presents it from the window
 // thread (gpu::present_surface), and both go through the same deko3d queue, swap chain and command memory.
 std::recursive_mutex g_lock;
+
+// Every WebGPU-shaped function starts with this: the lock, and with the native renderer on a line in the log, once each, because then none
+// of them should be called at all.
+void old_layer(bool &said, const char *name) {
+    if (said || !ps2::gs::gpu::deko::native::on()) return;
+    said = true;
+    std::fprintf(stderr, "[deko] old layer: %s\n", name);
+}
+#define OLD_LAYER                                         \
+    std::lock_guard<std::recursive_mutex> hold(g_lock);   \
+    static bool old_layer_said = false;                   \
+    old_layer(old_layer_said, __func__)
 
 WGPUStringView text(const char *s) { return WGPUStringView{s, std::strlen(s)}; }
 
@@ -134,7 +147,8 @@ struct WGPUDeviceImpl {
         std::shared_ptr<ps2::gs::gpu::deko::Memory> from, to;
         std::uint32_t from_offset, to_offset, bytes;
     };
-    static constexpr std::uint32_t kStagingBytes = 32u << 20;  // a busy fight writes up to 19 MB a frame
+    // a busy fight writes up to 19 MB a frame; the native renderer writes all but the texture cache's part of it in place
+    const std::uint32_t staging_bytes = ps2::gs::gpu::deko::native::on() ? 8u << 20 : 32u << 20;
     std::shared_ptr<ps2::gs::gpu::deko::Memory> staging[2];
     unsigned staging_at = 0;
     std::uint32_t staging_used = 0;
@@ -190,9 +204,13 @@ struct WGPUQueueImpl {
 struct WGPUBufferImpl {
     WGPUDeviceImpl *device = nullptr;
     std::shared_ptr<ps2::gs::gpu::deko::Memory> memory;
+    // Use::stream: the block the next submission is written into, and the submissions that last read the two
+    std::shared_ptr<ps2::gs::gpu::deko::Memory> other;
+    std::uint64_t memory_read_by = 0, other_read_by = 0;
     std::uint64_t size = 0;
     bool map_read = false;
     bool mapped = false;
+    bool probe = false;  // labelled "probe": uncached on both sides, read without waiting once its submission is known to be over
     // A bind group keeps the buffer it names alive, as WebGPU says it must: gpu.cpp releases a buffer the moment it has handed it over
     // (ensure_capacity does exactly that when the arena grows), and a raw pointer there would be read after it was freed.
     std::uint32_t refs = 1;
@@ -246,6 +264,7 @@ struct WGPUBindGroupImpl {
         std::uint64_t offset = 0, size = 0;
         WGPUTextureView texture = nullptr;
         bool is_buffer = false;
+        ps2::gs::gpu::deko::native::Kind kind = ps2::gs::gpu::deko::native::Kind::storage;  // native groups, which have no layout
     };
     std::vector<Entry> entries;
 };
@@ -269,6 +288,7 @@ struct WGPURenderPipelineImpl {
     dk::ColorState color;
     dk::ColorWriteState write;
     std::vector<dk::BlendState> blends;
+    std::vector<std::uint32_t> blend_words;  // the corrected command (bind_blends)
     dk::DepthStencilState depth;
     bool ready = false;
 };
@@ -294,6 +314,7 @@ struct WGPUComputePassEncoderImpl {
 struct WGPURenderPassEncoderImpl {
     WGPUCommandEncoderImpl *encoder = nullptr;
     WGPURenderPipelineImpl *pipeline = nullptr;
+    const void *target = nullptr;  // the colour image (Image)
     std::uint32_t width = 0, height = 0;
     std::uint32_t begin_report = ~0u;
     std::string timed_name;
@@ -426,14 +447,14 @@ extern "C" {
 // Instance, adapter, device
 // ---------------------------------------------------------------------------------------------------------------------------------
 
-WGPUInstance wgpuCreateInstance(WGPUInstanceDescriptor const *) { return new WGPUInstanceImpl; }
+WGPUInstance wgpuCreateInstance(WGPUInstanceDescriptor const *) { OLD_LAYER; return new WGPUInstanceImpl; }
 
 void wgpuInstanceRelease(WGPUInstance instance) { delete instance; }
 
-void wgpuInstanceProcessEvents(WGPUInstance) {}  // deko3d has no event loop: submissions either wait or they do not
+void wgpuInstanceProcessEvents(WGPUInstance) { OLD_LAYER; }  // deko3d has no event loop: submissions either wait or they do not
 
 WGPUFuture wgpuInstanceRequestAdapter(WGPUInstance, WGPURequestAdapterOptions const *, WGPURequestAdapterCallbackInfo info) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    OLD_LAYER;
     auto *adapter = new WGPUAdapterImpl;
     if (info.callback) info.callback(WGPURequestAdapterStatus_Success, adapter, text(""), info.userdata1, info.userdata2);
     return WGPUFuture{1};
@@ -442,7 +463,7 @@ WGPUFuture wgpuInstanceRequestAdapter(WGPUInstance, WGPURequestAdapterOptions co
 void wgpuAdapterRelease(WGPUAdapter adapter) { delete adapter; }
 
 WGPUStatus wgpuAdapterGetInfo(WGPUAdapter, WGPUAdapterInfo *info) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    OLD_LAYER;
     const auto copy = [](const char *s) {
         const std::size_t n = std::strlen(s);
         char *p = static_cast<char *>(std::malloc(n + 1));
@@ -461,12 +482,12 @@ WGPUStatus wgpuAdapterGetInfo(WGPUAdapter, WGPUAdapterInfo *info) {
 }
 
 void wgpuAdapterInfoFreeMembers(WGPUAdapterInfo info) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    OLD_LAYER;
     for (WGPUStringView v : {info.vendor, info.architecture, info.device, info.description}) std::free(const_cast<char *>(v.data));
 }
 
 WGPUStatus wgpuAdapterGetLimits(WGPUAdapter, WGPULimits *limits) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    OLD_LAYER;
     // The console has 3 GiB of memory the program may use in title takeover; a single buffer is never anywhere near this.
     limits->maxStorageBufferBindingSize = 512ull << 20;
     limits->maxBufferSize = 512ull << 20;
@@ -484,18 +505,18 @@ WGPUStatus wgpuAdapterGetLimits(WGPUAdapter, WGPULimits *limits) {
 WGPUStatus wgpuDeviceGetLimits(WGPUDevice, WGPULimits *limits) { return wgpuAdapterGetLimits(nullptr, limits); }
 
 WGPUBool wgpuAdapterHasFeature(WGPUAdapter, WGPUFeatureName feature) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    OLD_LAYER;
     // Dual-source blending is on the hardware and in hw.wgsl. Timestamp queries: deko3d has no query sets, so gpu.cpp's own timing is off.
     return feature == WGPUFeatureName_DualSourceBlending;
 }
 
-WGPUFuture wgpuAdapterRequestDevice(WGPUAdapter, WGPUDeviceDescriptor const *descriptor, WGPURequestDeviceCallbackInfo info) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
+// The device with its queue, shader memory and descriptor tables; nullptr and the reason when it did not open.
+static WGPUDeviceImpl *open_device(const char *&why) {
     auto *d = new WGPUDeviceImpl;
     if (!d->gpu.open()) {
         delete d;
-        if (info.callback) info.callback(WGPURequestDeviceStatus_Error, nullptr, text("the deko3d device did not open"), info.userdata1, info.userdata2);
-        return WGPUFuture{1};
+        why = "the deko3d device did not open";
+        return nullptr;
     }
     d->queue = std::make_unique<WGPUQueueImpl>();
     d->queue->device = d;
@@ -503,8 +524,8 @@ WGPUFuture wgpuAdapterRequestDevice(WGPUAdapter, WGPUDeviceDescriptor const *des
     d->code_memory = d->gpu.allocate(512 * 1024, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code);
     if (!d->code_memory) {
         delete d;
-        if (info.callback) info.callback(WGPURequestDeviceStatus_Error, nullptr, text("no memory for shader code"), info.userdata1, info.userdata2);
-        return WGPUFuture{1};
+        why = "no memory for shader code";
+        return nullptr;
     }
     // The image and sampler descriptors a shader's bindings index into: deko3d binds images by handle, and a handle is an index here.
     constexpr std::uint32_t kImages = 1024, kSamplers = 256;
@@ -512,30 +533,36 @@ WGPUFuture wgpuAdapterRequestDevice(WGPUAdapter, WGPUDeviceDescriptor const *des
                                      DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
     if (!d->descriptors) {
         delete d;
-        if (info.callback) info.callback(WGPURequestDeviceStatus_Error, nullptr, text("no memory for the image descriptors"), info.userdata1, info.userdata2);
-        return WGPUFuture{1};
+        why = "no memory for the image descriptors";
+        return nullptr;
     }
-    (void)descriptor;
     std::fprintf(stderr, "[deko] device open (deko3d)\n");
-    if (info.callback) info.callback(WGPURequestDeviceStatus_Success, d, text(""), info.userdata1, info.userdata2);
+    return d;
+}
+
+WGPUFuture wgpuAdapterRequestDevice(WGPUAdapter, WGPUDeviceDescriptor const *, WGPURequestDeviceCallbackInfo info) {
+    OLD_LAYER;
+    const char *why = "";
+    WGPUDeviceImpl *d = open_device(why);
+    if (info.callback) info.callback(d ? WGPURequestDeviceStatus_Success : WGPURequestDeviceStatus_Error, d, text(why), info.userdata1, info.userdata2);
     return WGPUFuture{1};
 }
 
 void wgpuDeviceRelease(WGPUDevice d) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    OLD_LAYER;
     if (!d) return;
     d->gpu.wait();
     delete d;
 }
 
 WGPUQueue wgpuDeviceGetQueue(WGPUDevice d) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    OLD_LAYER;
     trace("get queue");
     return d ? d->queue.get() : nullptr;
 }
 
 WGPUBool wgpuDevicePoll(WGPUDevice d, WGPUBool wait, WGPUSubmissionIndex const *) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    OLD_LAYER;
     if (d && wait) d->gpu.wait();
     return true;
 }
@@ -544,17 +571,18 @@ WGPUBool wgpuDevicePoll(WGPUDevice d, WGPUBool wait, WGPUSubmissionIndex const *
 // Buffers
 // ---------------------------------------------------------------------------------------------------------------------------------
 
-WGPUBuffer wgpuDeviceCreateBuffer(WGPUDevice d, WGPUBufferDescriptor const *descriptor) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
-    trace("create buffer, %llu bytes", static_cast<unsigned long long>(descriptor->size));
+static WGPUBuffer new_buffer(WGPUDeviceImpl *d, std::uint64_t size, bool map_read, bool probe) {
+    trace("create buffer, %llu bytes", static_cast<unsigned long long>(size));
     auto *b = new WGPUBufferImpl;
     b->device = d;
-    b->size = descriptor->size;
-    b->map_read = (descriptor->usage & WGPUBufferUsage_MapRead) != 0;
-    b->memory = d->gpu.allocate(std::max<std::uint64_t>(descriptor->size, 4), DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+    b->size = size;
+    b->map_read = map_read;
+    b->probe = probe;
+    b->memory = d->gpu.allocate(std::max<std::uint64_t>(size, 4),
+                                DkMemBlockFlags_CpuUncached | (b->probe ? DkMemBlockFlags_GpuUncached : DkMemBlockFlags_GpuCached));
     if (!b->memory) {
         delete b;
-        d->error("cannot create a buffer of " + std::to_string(descriptor->size) + " bytes");
+        d->error("cannot create a buffer of " + std::to_string(size) + " bytes");
         return nullptr;
     }
     // WebGPU buffers start as zeros
@@ -563,22 +591,27 @@ WGPUBuffer wgpuDeviceCreateBuffer(WGPUDevice d, WGPUBufferDescriptor const *desc
     return b;
 }
 
+WGPUBuffer wgpuDeviceCreateBuffer(WGPUDevice d, WGPUBufferDescriptor const *descriptor) {
+    OLD_LAYER;
+    const bool map_read = (descriptor->usage & WGPUBufferUsage_MapRead) != 0;
+    return new_buffer(d, descriptor->size, map_read,
+                      map_read && descriptor->label.data && descriptor->label.length == 5 && std::memcmp(descriptor->label.data, "probe", 5) == 0);
+}
+
 void wgpuBufferRelease(WGPUBuffer b) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    OLD_LAYER;
     if (b && --b->refs == 0) delete b;  // a bind group that names it still owns a reference
 }
 
-void wgpuQueueWriteBuffer(WGPUQueue queue, WGPUBuffer buffer, std::uint64_t offset, void const *data, std::size_t size) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
-    if (!queue || !buffer || !data || !size) return;
+static void queue_write(WGPUDeviceImpl *d, WGPUBuffer buffer, std::uint64_t offset, void const *data, std::size_t size) {
+    if (!d || !buffer || !data || !size) return;
     if (offset + size > buffer->size) {
-        queue->device->error("queue write past the end of a buffer");
+        d->error("queue write past the end of a buffer");
         return;
     }
-    WGPUDeviceImpl *d = queue->device;
     const std::uint32_t flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
     std::shared_ptr<ps2::gs::gpu::deko::Memory> &block = d->staging[d->staging_at];
-    if (!block) block = d->gpu.allocate(WGPUDeviceImpl::kStagingBytes, flags);
+    if (!block) block = d->gpu.allocate(d->staging_bytes, flags);
     std::shared_ptr<ps2::gs::gpu::deko::Memory> from = block;
     std::uint32_t from_offset = d->staging_used;
     if (from && size <= from->size - from_offset) {
@@ -593,30 +626,36 @@ void wgpuQueueWriteBuffer(WGPUQueue queue, WGPUBuffer buffer, std::uint64_t offs
     }
     std::memcpy(from->cpu + from_offset, data, size);
     d->writes.push_back({std::move(from), buffer->memory, from_offset, static_cast<std::uint32_t>(offset), static_cast<std::uint32_t>(size)});
-    queue->device->gpu.note_cpu_write();
+    d->gpu.note_cpu_write();
+}
+
+void wgpuQueueWriteBuffer(WGPUQueue queue, WGPUBuffer buffer, std::uint64_t offset, void const *data, std::size_t size) {
+    OLD_LAYER;
+    if (queue) queue_write(queue->device, buffer, offset, data, size);
 }
 
 WGPUFuture wgpuBufferMapAsync(WGPUBuffer b, WGPUMapMode, std::size_t, std::size_t, WGPUBufferMapCallbackInfo info) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    OLD_LAYER;
     if (!b || !b->map_read) {
         if (info.callback) info.callback(WGPUMapAsyncStatus_Error, text("the buffer is not MapRead"), info.userdata1, info.userdata2);
         return WGPUFuture{1};
     }
-    // What the GPU wrote has to be out of its L2 before the CPU reads the same bytes.
-    b->device->gpu.sync_for_cpu_read();
+    // What the GPU wrote has to be out of its L2 before the CPU reads the same bytes (a probe buffer is not in it: gpu.cpp maps one only
+    // after a later submission, which waited for the one that wrote it).
+    if (!b->probe) b->device->gpu.sync_for_cpu_read();
     b->mapped = true;
     if (info.callback) info.callback(WGPUMapAsyncStatus_Success, text(""), info.userdata1, info.userdata2);
     return WGPUFuture{1};
 }
 
 void const *wgpuBufferGetConstMappedRange(WGPUBuffer b, std::size_t offset, std::size_t) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    OLD_LAYER;
     if (!b || !b->mapped || !b->memory) return nullptr;
     return b->memory->cpu + offset;
 }
 
 void wgpuBufferUnmap(WGPUBuffer b) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    OLD_LAYER;
     if (b) b->mapped = false;
 }
 
@@ -625,7 +664,7 @@ void wgpuBufferUnmap(WGPUBuffer b) {
 // ---------------------------------------------------------------------------------------------------------------------------------
 
 WGPUTexture wgpuDeviceCreateTexture(WGPUDevice d, WGPUTextureDescriptor const *descriptor) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    OLD_LAYER;
     trace("create texture %ux%u, format %d", unsigned(descriptor->size.width), unsigned(descriptor->size.height), int(descriptor->format));
     ps2::gs::gpu::deko::Format format{};
     if (!to_deko_format(descriptor->format, format) || descriptor->dimension != WGPUTextureDimension_2D) {
@@ -647,10 +686,10 @@ WGPUTexture wgpuDeviceCreateTexture(WGPUDevice d, WGPUTextureDescriptor const *d
     return t;
 }
 
-void wgpuTextureRelease(WGPUTexture t) { delete t; }  // the images are shared pointers: the last owner frees the memory
+void wgpuTextureRelease(WGPUTexture t) { OLD_LAYER; delete t; }  // the images are shared pointers: the last owner frees the memory
 
 WGPUTextureView wgpuTextureCreateView(WGPUTexture t, WGPUTextureViewDescriptor const *) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    OLD_LAYER;
     trace("create view");
     if (!t) return nullptr;
     auto *v = new WGPUTextureViewImpl;
@@ -664,7 +703,7 @@ WGPUTextureView wgpuTextureCreateView(WGPUTexture t, WGPUTextureViewDescriptor c
 }
 
 void wgpuTextureViewRelease(WGPUTextureView v) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    OLD_LAYER;
     if (v && --v->refs == 0) delete v;  // a bind group or a render pass that used it still owns a reference
 }
 
@@ -673,7 +712,6 @@ void wgpuTextureViewRelease(WGPUTextureView v) {
 // ---------------------------------------------------------------------------------------------------------------------------------
 
 namespace {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
 
 DkCompareOp to_compare(WGPUCompareFunction f) {
     switch (f) {
@@ -933,7 +971,7 @@ void bind_group(DkCmdBuf cmd, const WGPUBindGroupImpl *group, bool compute, std:
 }
 
 WGPUBindGroupLayout wgpuDeviceCreateBindGroupLayout(WGPUDevice, WGPUBindGroupLayoutDescriptor const *descriptor) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    OLD_LAYER;
     trace("create bind group layout, %zu entries", static_cast<std::size_t>(descriptor->entryCount));
     auto *l = new WGPUBindGroupLayoutImpl;
     for (std::size_t i = 0; i < descriptor->entryCount; ++i) {
@@ -951,12 +989,12 @@ WGPUBindGroupLayout wgpuDeviceCreateBindGroupLayout(WGPUDevice, WGPUBindGroupLay
 }
 
 void wgpuBindGroupLayoutRelease(WGPUBindGroupLayout l) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    OLD_LAYER;
     if (l && --l->refs == 0) delete l;  // the groups and pipeline layouts made from it still own a reference
 }
 
 WGPUPipelineLayout wgpuDeviceCreatePipelineLayout(WGPUDevice, WGPUPipelineLayoutDescriptor const *descriptor) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    OLD_LAYER;
     trace("create pipeline layout");
     auto *p = new WGPUPipelineLayoutImpl;
     for (std::size_t i = 0; i < descriptor->bindGroupLayoutCount; ++i) {
@@ -968,7 +1006,7 @@ WGPUPipelineLayout wgpuDeviceCreatePipelineLayout(WGPUDevice, WGPUPipelineLayout
 }
 
 void wgpuPipelineLayoutRelease(WGPUPipelineLayout p) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    OLD_LAYER;
     if (!p) return;
     for (WGPUBindGroupLayoutImpl *layout : p->groups)
         if (layout && --layout->refs == 0) delete layout;
@@ -976,7 +1014,7 @@ void wgpuPipelineLayoutRelease(WGPUPipelineLayout p) {
 }
 
 WGPUBindGroup wgpuDeviceCreateBindGroup(WGPUDevice, WGPUBindGroupDescriptor const *descriptor) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    OLD_LAYER;
     trace("create bind group, %zu entries", static_cast<std::size_t>(descriptor->entryCount));
     auto *g = new WGPUBindGroupImpl;
     // Everything this group keeps a pointer to is held: gpu.cpp releases the layout, the buffers and the views as soon as it has made the
@@ -1002,8 +1040,7 @@ WGPUBindGroup wgpuDeviceCreateBindGroup(WGPUDevice, WGPUBindGroupDescriptor cons
     return g;
 }
 
-void wgpuBindGroupRelease(WGPUBindGroup g) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
+static void free_group(WGPUBindGroupImpl *g) {
     if (!g) return;
     for (const WGPUBindGroupImpl::Entry &entry : g->entries) {
         if (entry.is_buffer) {
@@ -1016,18 +1053,23 @@ void wgpuBindGroupRelease(WGPUBindGroup g) {
     delete g;
 }
 
+void wgpuBindGroupRelease(WGPUBindGroup g) {
+    OLD_LAYER;
+    free_group(g);
+}
+
 WGPUShaderModule wgpuDeviceCreateShaderModule(WGPUDevice, WGPUShaderModuleDescriptor const *) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    OLD_LAYER;
     trace("create shader module");
     // The module itself is only a handle: a pipeline names the entry point, and that name finds the module uam compiled
     // (dksh_table.cpp). Nothing is compiled or even parsed here.
     return new WGPUShaderModuleImpl;
 }
 
-void wgpuShaderModuleRelease(WGPUShaderModule m) { delete m; }
+void wgpuShaderModuleRelease(WGPUShaderModule m) { OLD_LAYER; delete m; }
 
 WGPUComputePipeline wgpuDeviceCreateComputePipeline(WGPUDevice d, WGPUComputePipelineDescriptor const *descriptor) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    OLD_LAYER;
     trace("create compute pipeline, entry point %.*s", int(descriptor->compute.entryPoint.length),
           descriptor->compute.entryPoint.data ? descriptor->compute.entryPoint.data : "");
     WGPUComputePipeline result = nullptr;
@@ -1045,16 +1087,16 @@ WGPUComputePipeline wgpuDeviceCreateComputePipeline(WGPUDevice d, WGPUComputePip
     return result;
 }
 
-void wgpuComputePipelineRelease(WGPUComputePipeline p) { delete p; }
+void wgpuComputePipelineRelease(WGPUComputePipeline p) { OLD_LAYER; delete p; }
 
 WGPURenderPipeline wgpuDeviceCreateRenderPipeline(WGPUDevice d, WGPURenderPipelineDescriptor const *descriptor) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    OLD_LAYER;
     trace("create render pipeline, vertex %.*s", int(descriptor->vertex.entryPoint.length),
           descriptor->vertex.entryPoint.data ? descriptor->vertex.entryPoint.data : "");
     WGPURenderPipeline result = nullptr;
     on_big_stack([&] {
     try {
-    auto *p = new WGPURenderPipelineImpl;
+    auto *p = new WGPURenderPipelineImpl();  // with (): the state blocks' unused bits are zero, and equal states compare equal
     p->vertex_entry = as_string(descriptor->vertex.entryPoint);
     if (descriptor->fragment) p->fragment_entry = as_string(descriptor->fragment->entryPoint);
     p->primitive = to_primitive(descriptor->primitive.topology);
@@ -1094,25 +1136,22 @@ WGPURenderPipeline wgpuDeviceCreateRenderPipeline(WGPUDevice d, WGPURenderPipeli
     return result;
 }
 
-void wgpuRenderPipelineRelease(WGPURenderPipeline p) { delete p; }
+void wgpuRenderPipelineRelease(WGPURenderPipeline p) { OLD_LAYER; delete p; }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
 // Command recording
 // ---------------------------------------------------------------------------------------------------------------------------------
 
-WGPUCommandEncoder wgpuDeviceCreateCommandEncoder(WGPUDevice d, WGPUCommandEncoderDescriptor const *) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
-    trace("create command encoder");
-    auto *e = new WGPUCommandEncoderImpl;
+// Opens a list in a free slot of command memory, with the descriptor tables bound.
+static bool open_list(WGPUDeviceImpl *d, WGPUCommandEncoderImpl *e) {
     e->device = d;
     // Each encoder records into a slot of the device's command memory (made once, reused every frame): gpu.cpp keeps several encoders
     // alive and submits them in one go, so each needs its own memory, but allocating a memory block per encoder would churn hundreds of
     // kilobytes a frame.
     WGPUDeviceImpl::CommandSlot *slot = d->take_slot();
     if (!slot) {
-        delete e;
         d->error("no free command memory for an encoder");
-        return nullptr;
+        return false;
     }
     if (!slot->memory) {
         stage("encoder: no memory in this slot yet, making 1 MiB of it");
@@ -1120,9 +1159,8 @@ WGPUCommandEncoder wgpuDeviceCreateCommandEncoder(WGPUDevice d, WGPUCommandEncod
         if (!slot->memory) {
             slot->state = WGPUDeviceImpl::CommandSlot::kFree;
             --d->slots_used;
-            delete e;
             d->error("no command memory for an encoder");
-            return nullptr;
+            return false;
         }
         slot->commands = dk::CmdBufMaker{d->gpu.device()}.create();
         stage("encoder: command buffer made, adding its memory");
@@ -1139,28 +1177,49 @@ WGPUCommandEncoder wgpuDeviceCreateCommandEncoder(WGPUDevice d, WGPUCommandEncod
     dkCmdBufBindSamplerDescriptorSet(e->commands, d->descriptors->gpu + kImages * sizeof(DkImageDescriptor), kSamplers);
     dkCmdBufBarrier(e->commands, DkBarrier_None, DkInvalidateFlags_Descriptors);
     stage("encoder: recording can start");
-    return e;
+    return true;
 }
 
-void wgpuCommandEncoderRelease(WGPUCommandEncoder e) { delete e; }
+WGPUCommandEncoder wgpuDeviceCreateCommandEncoder(WGPUDevice d, WGPUCommandEncoderDescriptor const *) {
+    OLD_LAYER;
+    trace("create command encoder");
+    auto *e = new WGPUCommandEncoderImpl;
+    if (open_list(d, e)) return e;
+    delete e;
+    return nullptr;
+}
+
+void wgpuCommandEncoderRelease(WGPUCommandEncoder e) { OLD_LAYER; delete e; }
 
 // Picture read-back for the debug captures (profile_submit, blit_check): not on deko3d, the copy is left out.
 void wgpuCommandEncoderCopyTextureToBuffer(WGPUCommandEncoder, WGPUTexelCopyTextureInfo const *, WGPUTexelCopyBufferInfo const *, WGPUExtent3D const *) {}
 
 void wgpuCommandEncoderCopyBufferToBuffer(WGPUCommandEncoder e, WGPUBuffer source, std::uint64_t source_offset, WGPUBuffer destination,
                                           std::uint64_t destination_offset, std::uint64_t size) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    OLD_LAYER;
     if (!e || !source || !destination || !size) return;
+    if (destination->probe) dkCmdBufBarrier(e->commands, DkBarrier_Full, 0);  // in the middle of a frame's list: after the writes before it
     dkCmdBufCopyBuffer(e->commands, source->memory->gpu + source_offset, destination->memory->gpu + destination_offset,
                        static_cast<std::uint32_t>(size));
+    if (destination->probe) dkCmdBufBarrier(e->commands, DkBarrier_Full, 0);
 }
 
 void wgpuCommandEncoderResolveQuerySet(WGPUCommandEncoder, WGPUQuerySet, std::uint32_t, std::uint32_t, WGPUBuffer, std::uint64_t) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    OLD_LAYER;
     log_once("timestamp queries do not exist on deko3d: the renderer's own GPU timing is off");
 }
 
 WGPUQuerySet wgpuDeviceCreateQuerySet(WGPUDevice, WGPUQuerySetDescriptor const *) { return nullptr; }
+
+// What the shader cores keep of memory is dropped after each dispatch. libdeko3d turns their cache of storage buffers on
+// (gpu_compute.cpp, sm_global_caching_enable) and only DkInvalidateFlags_Shader empties it; without that a later draw or dispatch of the
+// same list can read old pieces of what the dispatch wrote. Suspected cause of player 2's textures coming out in patches before a match
+// (console only, so not reproduced on a PC). PS2_DEKO_SHADER_CACHE=0 leaves it out, as before. Read at first use: launch.txt comes later
+// than start-up.
+static std::uint32_t after_compute() {
+    static const bool drop = !(std::getenv("PS2_DEKO_SHADER_CACHE") && std::getenv("PS2_DEKO_SHADER_CACHE")[0] == '0');
+    return DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors | (drop ? std::uint32_t{DkInvalidateFlags_Shader} : 0u);
+}
 
 // PS2_DEKO_HEAVY_BARRIER=1 (debugging): a full barrier that invalidates every cache after each dispatch and each render pass
 static bool heavy_barrier() {
@@ -1169,7 +1228,7 @@ static bool heavy_barrier() {
 }
 
 WGPUComputePassEncoder wgpuCommandEncoderBeginComputePass(WGPUCommandEncoder e, WGPUComputePassDescriptor const *) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    OLD_LAYER;
     static std::uint32_t passes_begun = 0;
     if (first_of(passes_begun, 24)) stage("compute pass %u: begins", passes_begun);
     auto *p = new WGPUComputePassEncoderImpl;
@@ -1179,7 +1238,7 @@ WGPUComputePassEncoder wgpuCommandEncoderBeginComputePass(WGPUCommandEncoder e, 
 }
 
 void wgpuComputePassEncoderSetPipeline(WGPUComputePassEncoder p, WGPUComputePipeline pipeline) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    OLD_LAYER;
     p->pipeline = pipeline;
     if (!pipeline || !pipeline->ready) return;
     if (p->begin_report != ~0u && p->timed_name.empty()) p->timed_name = "compute " + pipeline->entry_point;
@@ -1191,12 +1250,12 @@ void wgpuComputePassEncoderSetPipeline(WGPUComputePassEncoder p, WGPUComputePipe
 
 void wgpuComputePassEncoderSetBindGroup(WGPUComputePassEncoder p, std::uint32_t, WGPUBindGroup group, std::size_t count,
                                         std::uint32_t const *offsets) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    OLD_LAYER;
     bind_group(p->encoder->commands, group, true, count, offsets);
 }
 
 void wgpuComputePassEncoderDispatchWorkgroups(WGPUComputePassEncoder p, std::uint32_t x, std::uint32_t y, std::uint32_t z) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    OLD_LAYER;
     // A pipeline without a module is a program uam could not compile (hw_writeback_depth reads a depth texture). Counting the dispatches
     // it costs says whether this game needs that program at all: a run where the count stays at zero does not.
     if (p && p->pipeline && !p->pipeline->ready) ++p->encoder->device->skipped;
@@ -1208,20 +1267,20 @@ void wgpuComputePassEncoderDispatchWorkgroups(WGPUComputePassEncoder p, std::uin
     dkCmdBufDispatchCompute(cmd, x, y, z);
     // WebGPU: each dispatch sees what the one before it wrote.
     if (heavy_barrier()) dkCmdBufBarrier(cmd, DkBarrier_Full, 31u);
-    else dkCmdBufBarrier(cmd, DkBarrier_Primitives, DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors);
+    else dkCmdBufBarrier(cmd, DkBarrier_Primitives, after_compute());
 }
 
 void wgpuComputePassEncoderEnd(WGPUComputePassEncoder p) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    OLD_LAYER;
     if (!p || p->begin_report == ~0u) return;
     WGPUDeviceImpl *d = p->encoder->device;
     const std::uint32_t end = d->time_mark(p->encoder->commands);
     if (end != ~0u) d->timing.passes[d->timing.at].push_back({p->timed_name.empty() ? "compute (none)" : p->timed_name, p->begin_report, end});
 }
-void wgpuComputePassEncoderRelease(WGPUComputePassEncoder p) { delete p; }
+void wgpuComputePassEncoderRelease(WGPUComputePassEncoder p) { OLD_LAYER; delete p; }
 
 WGPURenderPassEncoder wgpuCommandEncoderBeginRenderPass(WGPUCommandEncoder e, WGPURenderPassDescriptor const *descriptor) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    OLD_LAYER;
     trace("begin render pass");
     static std::uint32_t passes_begun = 0;
     const bool loud = first_of(passes_begun, 24);
@@ -1238,6 +1297,7 @@ WGPURenderPassEncoder wgpuCommandEncoderBeginRenderPass(WGPUCommandEncoder e, WG
     if (descriptor->colorAttachmentCount && descriptor->colorAttachments[0].view && descriptor->colorAttachments[0].view->image) {
         color_view = descriptor->colorAttachments[0].view->image->view;
         color = &color_view;
+        p->target = descriptor->colorAttachments[0].view->image.get();
         p->width = descriptor->colorAttachments[0].view->width;
         p->height = descriptor->colorAttachments[0].view->height;
     }
@@ -1269,8 +1329,41 @@ WGPURenderPassEncoder wgpuCommandEncoderBeginRenderPass(WGPUCommandEncoder e, WG
     return p;
 }
 
+// libdeko3d's dkCmdBufBindBlendStates writes the colour's destination factor where the alpha's belongs (gpu_3d_state.cpp, FuncAlphaDst;
+// the installed library does it too: `stp w1, w6, [x4, #20]`). Every blended draw then left (source alpha + frame alpha * colour factor)
+// in the frame's alpha instead of the source's alpha, and shadows, which live in that alpha, came out in patches. So the command is made
+// here, seven words a target as the library makes them (read from its machine code), with the right last word: the method, colour equation,
+// source, destination, alpha equation, source, destination. Not with dkCmdBufBeginCaptureCmds: that throws away what the command buffer
+// holds and its end leaves it without memory (build 3 stopped there). PS2_DEKO_BLEND_FIX=0 sends the library's own.
+static void bind_blends(DkCmdBuf cmd, WGPURenderPipelineImpl &p) {
+    if (p.blends.empty()) return;
+    const std::uint32_t count = static_cast<std::uint32_t>(p.blends.size());
+    static const bool fix = !(std::getenv("PS2_DEKO_BLEND_FIX") && std::getenv("PS2_DEKO_BLEND_FIX")[0] == '0');
+    if (!fix) {
+        dkCmdBufBindBlendStates(cmd, 0, p.blends.data(), count);
+        return;
+    }
+    if (p.blend_words.empty()) {
+        const auto factor = [](DkBlendFactor f) {
+            const std::uint32_t v = static_cast<std::uint32_t>(f) & 0x3Fu;
+            return (v & 0x1Fu) | (v > 0x1Fu ? 0xC000u : 0u);
+        };
+        for (std::uint32_t i = 0; i < count; ++i) {
+            const DkBlendState &b = p.blends[i];
+            const std::uint32_t words[7] = {0x20060000u | (0x781u + i * 8u),
+                                            static_cast<std::uint32_t>(b.colorBlendOp), factor(b.srcColorBlendFactor), factor(b.dstColorBlendFactor),
+                                            static_cast<std::uint32_t>(b.alphaBlendOp), factor(b.srcAlphaBlendFactor), factor(b.dstAlphaBlendFactor)};
+            p.blend_words.insert(p.blend_words.end(), words, words + 7);
+        }
+        static bool said = false;
+        if (!said) std::fprintf(stderr, "[deko] blend states: the alpha's destination factor is put right\n");
+        said = true;
+    }
+    dkCmdBufReplayCmds(cmd, p.blend_words.data(), static_cast<std::uint32_t>(p.blend_words.size()));
+}
+
 void wgpuRenderPassEncoderSetPipeline(WGPURenderPassEncoder p, WGPURenderPipeline pipeline) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    OLD_LAYER;
     p->pipeline = pipeline;
     if (!pipeline || !pipeline->ready) return;
     if (p->begin_report != ~0u && p->timed_name.empty()) p->timed_name = "draw " + pipeline->vertex_entry + " + " + pipeline->fragment_entry;
@@ -1284,7 +1377,7 @@ void wgpuRenderPassEncoderSetPipeline(WGPURenderPassEncoder p, WGPURenderPipelin
     dkCmdBufBindColorState(cmd, &pipeline->color);
     dkCmdBufBindColorWriteState(cmd, &pipeline->write);
     dkCmdBufBindDepthStencilState(cmd, &pipeline->depth);
-    if (!pipeline->blends.empty()) dkCmdBufBindBlendStates(cmd, 0, pipeline->blends.data(), static_cast<std::uint32_t>(pipeline->blends.size()));
+    bind_blends(cmd, *pipeline);
 }
 
 // PS2_DEKO_SHOT=<n> with PS2_DEKO_SHOT_DIR=<folder>: every n-th present writes the back buffer (screen_*.ppm) and the pixels the blit
@@ -1357,32 +1450,32 @@ void take_shot(WGPUSurface s) {
 
 void wgpuRenderPassEncoderSetBindGroup(WGPURenderPassEncoder p, std::uint32_t, WGPUBindGroup group, std::size_t count,
                                        std::uint32_t const *offsets) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    OLD_LAYER;
     bind_group(p->encoder->commands, group, false, count, offsets);
     if (p->pipeline && p->pipeline->fragment_entry == "fs") note_blit(group);
 }
 
 void wgpuRenderPassEncoderSetViewport(WGPURenderPassEncoder p, float x, float y, float width, float height, float min_depth, float max_depth) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    OLD_LAYER;
     const DkViewport viewport{x, y, width, height, min_depth, max_depth};
     dkCmdBufSetViewports(p->encoder->commands, 0, &viewport, 1);
 }
 
 void wgpuRenderPassEncoderSetScissorRect(WGPURenderPassEncoder p, std::uint32_t x, std::uint32_t y, std::uint32_t width, std::uint32_t height) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    OLD_LAYER;
     const DkScissor scissor{x, y, width, height};
     dkCmdBufSetScissors(p->encoder->commands, 0, &scissor, 1);
 }
 
 void wgpuRenderPassEncoderSetBlendConstant(WGPURenderPassEncoder p, WGPUColor const *color) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    OLD_LAYER;
     dkCmdBufSetBlendConst(p->encoder->commands, static_cast<float>(color->r), static_cast<float>(color->g), static_cast<float>(color->b),
                           static_cast<float>(color->a));
 }
 
 void wgpuRenderPassEncoderDraw(WGPURenderPassEncoder p, std::uint32_t vertices, std::uint32_t instances, std::uint32_t first_vertex,
                               std::uint32_t first_instance) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    OLD_LAYER;
     if (!p || !p->pipeline || !p->pipeline->ready || !vertices) return;
     ++p->encoder->device->draws;
     static std::uint32_t drawn = 0;
@@ -1390,9 +1483,50 @@ void wgpuRenderPassEncoderDraw(WGPURenderPassEncoder p, std::uint32_t vertices, 
     dkCmdBufDraw(p->encoder->commands, p->pipeline->primitive, vertices, instances, first_vertex, first_instance);
 }
 
+// The panel over the picture (gpu.cpp, set_overlay): the quick menu, a note or the frame counter. Its pixels are copied onto the screen's
+// image after the pass that drew the picture there: the console has no program for it, and a copy needs none (it covers what is under
+// it). Three blocks in turn, so that one the GPU still copies from is not written.
+static struct DekoOverlay {
+    std::shared_ptr<ps2::gs::gpu::deko::Memory> pixels[3];
+    std::shared_ptr<ps2::gs::gpu::deko::Image> screen;  // the back buffer this frame draws onto
+    int at = 0;
+    bool on = false;
+    std::uint32_t x = 0, y = 0, width = 0, height = 0;
+} g_deko_overlay;
+
+static void set_overlay(WGPUSurface s, const std::uint32_t *rgba, std::uint32_t width, std::uint32_t height, std::uint32_t x, std::uint32_t y) {
+    DekoOverlay &o = g_deko_overlay;
+    o.on = false;
+    if (!s || !s->device || !rgba || !width || !height) return;
+    o.at = (o.at + 1) % 3;
+    std::shared_ptr<ps2::gs::gpu::deko::Memory> &m = o.pixels[o.at];
+    const std::uint64_t bytes = std::uint64_t{width} * height * 4u;
+    if (!m || m->size < bytes) m = s->device->gpu.allocate(std::max<std::uint64_t>(bytes, 64 * 1024), DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+    if (!m) return;
+    std::memcpy(m->cpu, rgba, bytes);
+    s->device->gpu.note_cpu_write();
+    o.x = x, o.y = y, o.width = width, o.height = height, o.on = true;
+}
+
+void wgpuDekoOverlay(WGPUSurface s, const std::uint32_t *rgba, std::uint32_t width, std::uint32_t height, std::uint32_t x, std::uint32_t y) {
+    OLD_LAYER;
+    set_overlay(s, rgba, width, height, x, y);
+}
+
+static void draw_overlay(DkCmdBuf cmd, const void *target, std::uint32_t width, std::uint32_t height) {
+    const DekoOverlay &o = g_deko_overlay;
+    if (!o.on || !o.screen || target != o.screen.get() || o.x + o.width > width || o.y + o.height > height) return;
+    dkCmdBufBarrier(cmd, DkBarrier_Fragments, DkInvalidateFlags_Image);
+    const DkImageRect rect{o.x, o.y, 0, o.width, o.height, 1};
+    const DkCopyBuf from{o.pixels[o.at]->gpu, 0, 0};
+    dkCmdBufCopyBufferToImage(cmd, &from, &o.screen->view, &rect, 0);
+    dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+}
+
 void wgpuRenderPassEncoderEnd(WGPURenderPassEncoder p) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    OLD_LAYER;
     if (!p) return;
+    draw_overlay(p->encoder->commands, p->target, p->width, p->height);
     // WebGPU: what a pass drew is there for whatever reads it next (a compute pass loading the colour or depth image, a later pass sampling it).
     // Without this a texture read can see the cache's old lines.
     if (heavy_barrier()) dkCmdBufBarrier(p->encoder->commands, DkBarrier_Full, 31u);
@@ -1402,15 +1536,15 @@ void wgpuRenderPassEncoderEnd(WGPURenderPassEncoder p) {
     const std::uint32_t end = d->time_mark(p->encoder->commands);
     if (end != ~0u) d->timing.passes[d->timing.at].push_back({p->timed_name.empty() ? "draw (clear only)" : p->timed_name, p->begin_report, end});
 }
-void wgpuRenderPassEncoderRelease(WGPURenderPassEncoder p) { delete p; }
+void wgpuRenderPassEncoderRelease(WGPURenderPassEncoder p) { OLD_LAYER; delete p; }
 
 void wgpuRenderPassSetAreaHint(std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    OLD_LAYER;
     // deko3d's render targets are whole images and the scissor says what a pass touches: there is no render area to narrow.
 }
 
 WGPUCommandBuffer wgpuCommandEncoderFinish(WGPUCommandEncoder e, WGPUCommandBufferDescriptor const *) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    OLD_LAYER;
     if (!e) return nullptr;
     auto *c = new WGPUCommandBufferImpl;
     c->memory = e->memory;
@@ -1422,13 +1556,9 @@ WGPUCommandBuffer wgpuCommandEncoderFinish(WGPUCommandEncoder e, WGPUCommandBuff
     return c;
 }
 
-void wgpuCommandBufferRelease(WGPUCommandBuffer c) { delete c; }  // its memory is held by the device until the GPU is done with it
+void wgpuCommandBufferRelease(WGPUCommandBuffer c) { OLD_LAYER; delete c; }  // its memory is held by the device until the GPU is done with it
 
-void wgpuQueueSubmit(WGPUQueue queue, std::size_t count, WGPUCommandBuffer const *commands) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
-    trace("submit %zu command buffers", static_cast<std::size_t>(count));
-    if (!queue || !count) return;
-    WGPUDeviceImpl *d = queue->device;
+static void send_lists(WGPUDeviceImpl *d, std::size_t count, WGPUCommandBuffer const *commands) {
     stage("submit %u: %zu list(s), starting the frame's list", d->submits + 1, count);
     // One list per frame on the device's queue: the previous frame is finished first, which also frees its command memory.
     DkCmdBuf main = d->gpu.begin();
@@ -1447,7 +1577,7 @@ void wgpuQueueSubmit(WGPUQueue queue, std::size_t count, WGPUCommandBuffer const
             d->retired.push_back(std::move(w.from));
             d->retired.push_back(std::move(w.to));
         }
-        dkCmdBufBarrier(main, DkBarrier_Full, DkInvalidateFlags_L2Cache);
+        dkCmdBufBarrier(main, DkBarrier_Full, DkInvalidateFlags_L2Cache | DkInvalidateFlags_Shader);
         d->writes.clear();
         d->staging_at ^= 1u;
         d->staging_used = 0;
@@ -1489,8 +1619,14 @@ void wgpuQueueSubmit(WGPUQueue queue, std::size_t count, WGPUCommandBuffer const
     }
 }
 
+void wgpuQueueSubmit(WGPUQueue queue, std::size_t count, WGPUCommandBuffer const *commands) {
+    OLD_LAYER;
+    trace("submit %zu command buffers", static_cast<std::size_t>(count));
+    if (queue && count) send_lists(queue->device, count, commands);
+}
+
 WGPUFuture wgpuQueueOnSubmittedWorkDone(WGPUQueue queue, WGPUQueueWorkDoneCallbackInfo info) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    OLD_LAYER;
     if (queue) queue->device->gpu.wait();
     if (info.callback) info.callback(WGPUQueueWorkDoneStatus_Success, text(""), info.userdata1, info.userdata2);
     return WGPUFuture{1};
@@ -1501,22 +1637,22 @@ WGPUFuture wgpuQueueOnSubmittedWorkDone(WGPUQueue queue, WGPUQueueWorkDoneCallba
 // ---------------------------------------------------------------------------------------------------------------------------------
 
 WGPUSurface wgpuCreateViSurface(WGPUInstance, void *window) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    OLD_LAYER;
     auto *s = new WGPUSurfaceImpl;
     s->window = window;
     return s;
 }
 
 WGPUSurface wgpuInstanceCreateSurface(WGPUInstance, WGPUSurfaceDescriptor const *) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    OLD_LAYER;
     log_once("only the console's own display is implemented: no other kind of surface");
     return nullptr;
 }
 
-void wgpuSurfaceRelease(WGPUSurface s) { delete s; }
+void wgpuSurfaceRelease(WGPUSurface s) { OLD_LAYER; delete s; }
 
 WGPUStatus wgpuSurfaceGetCapabilities(WGPUSurface s, WGPUAdapter, WGPUSurfaceCapabilities *caps) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    OLD_LAYER;
     if (!s || !caps) return WGPUStatus_Error;
     // The back buffers are RGBA8, presented from three images, and the display locks the picture to the screen's refresh.
     auto *formats = static_cast<WGPUTextureFormat *>(std::malloc(sizeof(WGPUTextureFormat)));
@@ -1536,41 +1672,53 @@ WGPUStatus wgpuSurfaceGetCapabilities(WGPUSurface s, WGPUAdapter, WGPUSurfaceCap
 }
 
 void wgpuSurfaceCapabilitiesFreeMembers(WGPUSurfaceCapabilities caps) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    OLD_LAYER;
     std::free(const_cast<WGPUTextureFormat *>(caps.formats));
     std::free(const_cast<WGPUPresentMode *>(caps.presentModes));
     std::free(const_cast<WGPUCompositeAlphaMode *>(caps.alphaModes));
 }
 
-void wgpuSurfaceConfigure(WGPUSurface s, WGPUSurfaceConfiguration const *config) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
-    trace("configure surface %ux%u", config ? unsigned(config->width) : 0u, config ? unsigned(config->height) : 0u);
-    if (!s || !config || !config->device) return;
-    s->device = config->device;
-    s->width = config->width ? config->width : 1280;
-    s->height = config->height ? config->height : 720;
+static bool make_swapchain(WGPUSurface s, WGPUDeviceImpl *d, std::uint32_t width, std::uint32_t height) {
+    trace("configure surface %ux%u", width, height);
+    s->device = d;
+    s->width = width ? width : 1280;
+    s->height = height ? height : 720;
     // The console's display is the default window; the window layer hands the surface a Vi target and no window handle, because there is
     // no handle on this platform - the window is libnx's.
     if (!s->window) s->window = nwindowGetDefault();
     if (!s->swapchain.create(s->device->gpu, s->window, s->width, s->height)) {
         s->device->error("the swap chain could not be made on the console's window");
-        return;
+        return false;
     }
     std::fprintf(stderr, "[deko] surface configured: %ux%u, three back buffers\n", s->width, s->height);
+    return true;
 }
 
-bool wgpuSurfaceHasSwapchain(WGPUSurface s) { return s && s->swapchain.ok(); }
+void wgpuSurfaceConfigure(WGPUSurface s, WGPUSurfaceConfiguration const *config) {
+    OLD_LAYER;
+    if (s && config && config->device) make_swapchain(s, config->device, config->width, config->height);
+}
 
-void wgpuSurfaceGetCurrentTexture(WGPUSurface s, WGPUSurfaceTexture *texture) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
-    texture->texture = nullptr;
-    texture->status = WGPUSurfaceGetCurrentTextureStatus_Error;
-    if (!s || !s->swapchain.ok()) return;
+bool wgpuSurfaceHasSwapchain(WGPUSurface s) { OLD_LAYER; return s && s->swapchain.ok(); }
+
+static std::shared_ptr<ps2::gs::gpu::deko::Image> acquire_screen(WGPUSurface s) {
+    if (!s || !s->swapchain.ok()) return nullptr;
     // Blocks until the compositor frees a back buffer. If the log ends on the line before this call, that is where it waits.
     static std::uint32_t acquires = 0;
     if (acquires < 4) std::fprintf(stderr, "[deko] acquire #%u: waiting for a back buffer\n", acquires + 1);
     const std::shared_ptr<ps2::gs::gpu::deko::Image> image = s->swapchain.acquire();
     if (acquires < 4) std::fprintf(stderr, "[deko] acquire #%u: got one\n", ++acquires);
+    if (!image) return nullptr;
+    s->acquired = true;
+    g_deko_overlay.screen = image;
+    return image;
+}
+
+void wgpuSurfaceGetCurrentTexture(WGPUSurface s, WGPUSurfaceTexture *texture) {
+    OLD_LAYER;
+    texture->texture = nullptr;
+    texture->status = WGPUSurfaceGetCurrentTextureStatus_Error;
+    const std::shared_ptr<ps2::gs::gpu::deko::Image> image = acquire_screen(s);
     if (!image) return;
     auto *t = new WGPUTextureImpl;
     t->device = s->device;
@@ -1579,21 +1727,24 @@ void wgpuSurfaceGetCurrentTexture(WGPUSurface s, WGPUSurfaceTexture *texture) {
     t->width = s->swapchain.width();
     t->height = s->swapchain.height();
     t->borrowed = true;  // the swap chain owns it
-    s->acquired = true;
     texture->texture = t;
     texture->status = WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal;
 }
 
-WGPUStatus wgpuSurfacePresent(WGPUSurface s) {
-    std::lock_guard<std::recursive_mutex> hold(g_lock);
-    if (!s || !s->swapchain.ok() || !s->acquired) return WGPUStatus_Error;
+static bool present_screen(WGPUSurface s) {
+    if (!s || !s->swapchain.ok() || !s->acquired) return false;
     static std::uint32_t presents = 0;
     if (presents < 4) std::fprintf(stderr, "[deko] present #%u\n", presents + 1);
     s->acquired = false;
     take_shot(s);
     s->swapchain.present();
     if (presents < 4) std::fprintf(stderr, "[deko] present #%u done\n", ++presents);
-    return WGPUStatus_Success;
+    return true;
+}
+
+WGPUStatus wgpuSurfacePresent(WGPUSurface s) {
+    OLD_LAYER;
+    return present_screen(s) ? WGPUStatus_Success : WGPUStatus_Error;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -1635,3 +1786,449 @@ void wgpuRenderPassEncoderSetVertexBuffer(WGPURenderPassEncoder, std::uint32_t, 
 }
 
 }
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// The native renderer's device, memory, images, programs and display (deko_frame.hpp)
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+namespace ps2::gs::gpu::deko::native {
+
+WGPUDeviceImpl *g_native = nullptr;
+
+bool on() {
+    static const bool native = [] {
+        const auto is = [](const char *name, char value) { const char *v = std::getenv(name); return v && v[0] == value; };
+        const auto set = [](const char *name) { const char *v = std::getenv(name); return v && *v; };
+        return !is("PS2_DEKO_NATIVE", '0') && !is("PS2_GPU_HW", '1') && !is("PS2_GPU_HW_CACHE", '1') && !set("PS2_GPU_BENCH") && !set("PS2_GPU_PROFILE");
+    }();
+    return native;
+}
+
+bool open(WGPUDevice &device, WGPUQueue &queue) {
+    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    const char *why = "";
+    g_native = open_device(why);
+    if (!g_native) {
+        std::fprintf(stderr, "[deko] %s\n", why);
+        return false;
+    }
+    std::fprintf(stderr, "[deko] native renderer: memory, programs, frames and the screen go straight to deko3d (PS2_DEKO_NATIVE=0 goes back)\n");
+    device = g_native;
+    queue = g_native->queue.get();
+    return true;
+}
+
+WGPUBuffer buffer(std::uint64_t size, Use use) {
+    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    WGPUBuffer b = new_buffer(g_native, size, use == Use::read || use == Use::probe, use == Use::probe);
+    if (!b || use != Use::stream) return b;
+    b->other = g_native->gpu.allocate(b->memory->size, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+    if (b->other) std::memset(b->other->cpu, 0, b->other->size);
+    else std::fprintf(stderr, "[deko] no second block of %u bytes: each frame waits for the one before it\n", b->memory->size);
+    return b;
+}
+
+void drop(WGPUBuffer b) {
+    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    if (b && --b->refs == 0) delete b;  // its memory goes once the GPU is done with it (retire)
+}
+
+void write(WGPUBuffer to, std::uint64_t offset, const void *data, std::uint64_t size) {
+    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    queue_write(g_native, to, offset, data, size);
+}
+
+void stream_next(WGPUBuffer b) {
+    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    if (!b) return;
+    if (b->other) {
+        std::swap(b->memory, b->other);
+        std::swap(b->memory_read_by, b->other_read_by);
+    }
+    // One submission runs at a time and sending one waits for the one before it, so only the last sent can still be reading.
+    if (b->memory_read_by >= g_native->submits && g_native->submits) g_native->gpu.wait();
+    b->memory_read_by = std::uint64_t{g_native->submits} + 1;
+}
+
+void stream(WGPUBuffer to, std::uint64_t offset, const void *data, std::uint64_t size) {
+    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    if (!to || !data || !size) return;
+    if (offset + size > to->size) {
+        g_native->error("a frame's data does not fit its buffer");
+        return;
+    }
+    std::memcpy(to->memory->cpu + offset, data, size);
+    g_native->gpu.note_cpu_write();
+}
+
+const std::uint8_t *read(WGPUBuffer b) {
+    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    if (!b) return nullptr;
+    g_native->gpu.sync_for_cpu_read();
+    return b->memory->cpu;
+}
+
+const std::uint8_t *peek(WGPUBuffer b) { return b && b->probe ? b->memory->cpu : nullptr; }
+
+void wait() {
+    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    if (g_native) g_native->gpu.wait();
+}
+
+WGPUTextureView image(std::uint32_t width, std::uint32_t height, WGPUTextureFormat format, WGPUTextureUsage usage) {
+    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    Format as{};
+    std::shared_ptr<Image> made = to_deko_format(format, as) ? g_native->gpu.image(width, height, as, to_deko_flags(usage)) : nullptr;
+    if (!made) {
+        g_native->error("cannot make an image of " + std::to_string(width) + "x" + std::to_string(height) + ", format " + std::to_string(int(format)));
+        return nullptr;
+    }
+    auto *v = new WGPUTextureViewImpl;
+    v->device = g_native;
+    v->image = std::move(made);
+    v->width = width;
+    v->height = height;
+    return v;
+}
+
+WGPUBindGroup bindings(std::initializer_list<Binding> list) {
+    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    auto *g = new WGPUBindGroupImpl;
+    for (const Binding &b : list) {
+        const bool is_buffer = b.kind == Kind::storage || b.kind == Kind::uniform || b.kind == Kind::uniform_moving;
+        if (b.at >= 16 || (is_buffer ? !b.buffer : !b.view)) {
+            std::fprintf(stderr, "[deko] binding %u has nothing to bind\n", b.at);
+            continue;
+        }
+        WGPUBindGroupImpl::Entry entry;
+        entry.binding = b.at;
+        entry.kind = b.kind;
+        entry.is_buffer = is_buffer;
+        entry.buffer = is_buffer ? b.buffer : nullptr;
+        entry.texture = is_buffer ? nullptr : b.view;
+        entry.size = b.size;
+        if (is_buffer) ++b.buffer->refs;
+        else ++b.view->refs;
+        g->entries.push_back(entry);
+    }
+    return g;
+}
+
+void drop(WGPUBindGroup g) {
+    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    free_group(g);
+}
+
+WGPUComputePipeline program(const char *name) {
+    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    auto *p = new WGPUComputePipelineImpl;
+    p->entry_point = name;
+    on_big_stack([&] { p->ready = load_program(g_native, p->entry_point, p->shader); });
+    return p;
+}
+
+void drop(WGPUComputePipeline p) { delete p; }
+
+WGPURenderPipeline program(const DrawProgram &from) {
+    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    auto *p = new WGPURenderPipelineImpl();  // with (): the state blocks' unused bits are zero, and equal states compare equal
+    p->vertex_entry = from.vertex;
+    p->fragment_entry = from.fragment;
+    p->rasterizer.setCullMode(DkFace_None).setFrontFace(DkFrontFace_CCW);
+    // deko3d's defaults test and write depth. The hardware writes depth only while the test is enabled, so "always pass, and write" has it on.
+    p->depth.setDepthTestEnable(false).setDepthWriteEnable(false);
+    if (from.depth) {
+        p->depth.setDepthCompareOp(to_compare(from.compare));
+        p->depth.setDepthTestEnable(from.depth_write || from.compare != WGPUCompareFunction_Always);
+        p->depth.setDepthWriteEnable(from.depth_write);
+    }
+    dk::BlendState blend;
+    if (from.blend) {
+        blend.setOps(to_blend_op(from.blend->color.operation), to_blend_op(from.blend->alpha.operation));
+        blend.setFactors(to_blend_factor(from.blend->color.srcFactor), to_blend_factor(from.blend->color.dstFactor), to_blend_factor(from.blend->alpha.srcFactor),
+                         to_blend_factor(from.blend->alpha.dstFactor));
+    }
+    p->blends.push_back(blend);
+    p->color.setBlendEnable(0, from.blend != nullptr);
+    p->write.setMask(0, from.channels);
+    on_big_stack([&] { p->ready = load_program(g_native, p->vertex_entry, p->vertex) && load_program(g_native, p->fragment_entry, p->fragment); });
+    return p;
+}
+
+WGPUSurface screen_open(void *window, std::uint32_t width, std::uint32_t height) {
+    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    auto *s = new WGPUSurfaceImpl;
+    s->window = window;
+    if (make_swapchain(s, g_native, width, height)) return s;
+    delete s;
+    return nullptr;
+}
+
+bool screen_resize(WGPUSurface s, std::uint32_t width, std::uint32_t height) {
+    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    return s && make_swapchain(s, g_native, width, height);
+}
+
+bool screen_acquire(WGPUSurface s) {
+    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    return acquire_screen(s) != nullptr;
+}
+
+void screen_present(WGPUSurface s) {
+    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    present_screen(s);
+}
+
+void screen_overlay(WGPUSurface s, const std::uint32_t *rgba, std::uint32_t width, std::uint32_t height, std::uint32_t x, std::uint32_t y) {
+    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    set_overlay(s, rgba, width, height, x, y);
+}
+
+}  // namespace ps2::gs::gpu::deko::native
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// The frame recorder (deko_frame.hpp)
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+namespace ps2::gs::gpu::deko::frame {
+namespace {
+
+constexpr std::uint32_t kBindings = 16;
+
+struct Held {  // what one stage's bindings hold in the command buffer
+    DkBufExtents uniform[kBindings], storage[kBindings];
+    DkResHandle image[kBindings], texture[kBindings];
+};
+
+struct Recorder {
+    WGPUCommandEncoderImpl *encoder = nullptr;
+    DkCmdBuf cmd = nullptr;
+    Held compute, draw;  // the vertex and fragment stages are always bound alike
+    const WGPUComputePipelineImpl *program = nullptr;
+    const DkShader *vertex = nullptr, *fragment = nullptr;
+    const WGPURenderPipelineImpl *state = nullptr;
+    bool blend_known = false, set_up = false, no_target = false;
+    float blend = 0.0f;
+    Box scissor{};
+    std::uint32_t mark = ~0u;  // PS2_DEKO_TIME: the pass being timed
+    std::string timed;
+    std::uint64_t sent = 0, kept = 0;
+} g_rec;
+WGPUCommandEncoderImpl g_list;  // the open list
+
+void forget() {
+    std::memset(&g_rec.compute, 0xFF, sizeof g_rec.compute);
+    std::memset(&g_rec.draw, 0xFF, sizeof g_rec.draw);
+    g_rec.program = nullptr;
+    g_rec.vertex = g_rec.fragment = nullptr;
+    g_rec.state = nullptr;
+    g_rec.blend_known = g_rec.set_up = false;
+    g_rec.scissor = {-1, -1, -1, -1};
+}
+
+template <typename T>
+bool changed(T &held, const T &now) {
+    if (!std::memcmp(&held, &now, sizeof now)) {
+        ++g_rec.kept;
+        return false;
+    }
+    held = now;
+    ++g_rec.sent;
+    return true;
+}
+
+// What the shaders of the coming draw or dispatch read and write, without what is bound already.
+void bind(const WGPUBindGroupImpl *group, bool compute, std::uint32_t moved) {
+    using native::Kind;
+    if (!group) return;
+    Held &held = compute ? g_rec.compute : g_rec.draw;
+    const DkStage stages[2] = {compute ? DkStage_Compute : DkStage_Vertex, DkStage_Fragment};
+    const int count = compute ? 1 : 2;
+    for (const WGPUBindGroupImpl::Entry &entry : group->entries) {
+        if (entry.is_buffer) {
+            const std::uint64_t offset = entry.kind == Kind::uniform_moving ? moved : 0u, whole = entry.buffer->size;
+            if (offset >= whole) continue;
+            const bool uniform = entry.kind != Kind::storage;
+            std::uint64_t size = std::min(entry.size ? entry.size : whole - offset, whole - offset);
+            if (uniform) size = std::min<std::uint64_t>(size, DK_UNIFORM_BUF_MAX_SIZE);
+            DkBufExtents extents;
+            std::memset(&extents, 0, sizeof extents);  // compared as bytes
+            extents.addr = entry.buffer->memory->gpu + offset;
+            extents.size = static_cast<std::uint32_t>(size);
+            if (!changed(uniform ? held.uniform[entry.binding] : held.storage[entry.binding], extents)) continue;
+            for (int i = 0; i < count; ++i) {
+                if (uniform) dkCmdBufBindUniformBuffers(g_rec.cmd, stages[i], entry.binding, &extents, 1);
+                else dkCmdBufBindStorageBuffers(g_rec.cmd, stages[i], entry.binding, &extents, 1);
+            }
+        } else {
+            const bool storage = entry.kind == Kind::image_written;
+            DkResHandle handle = 0;
+            if (!texture_handle(entry.texture->device, entry.texture->image, storage, handle)) continue;
+            if (!changed(storage ? held.image[entry.binding] : held.texture[entry.binding], handle)) continue;
+            for (int i = 0; i < count; ++i) {
+                if (storage) dkCmdBufBindImages(g_rec.cmd, stages[i], entry.binding, &handle, 1);
+                else dkCmdBufBindTextures(g_rec.cmd, stages[i], entry.binding, &handle, 1);
+            }
+        }
+    }
+}
+
+void time_begin(const std::string &name) {
+    static const bool timing = std::getenv("PS2_DEKO_TIME") && std::getenv("PS2_DEKO_TIME")[0] == '1';
+    if (!timing) return;
+    g_rec.mark = g_rec.encoder->device->time_mark(g_rec.cmd);
+    g_rec.timed = name;
+}
+
+void time_end() {
+    if (g_rec.mark == ~0u) return;
+    WGPUDeviceImpl *d = g_rec.encoder->device;
+    const std::uint32_t last = d->time_mark(g_rec.cmd);
+    if (last != ~0u) d->timing.passes[d->timing.at].push_back({g_rec.timed.empty() ? "native" : g_rec.timed, g_rec.mark, last});
+    g_rec.mark = ~0u;
+    g_rec.timed.clear();
+}
+
+}  // namespace
+
+bool begin() {
+    g_lock.lock();  // one lock for the whole list: the window thread's present waits as it does for any other call
+    if (!native::g_native || !open_list(native::g_native, &g_list)) {
+        g_lock.unlock();
+        return false;
+    }
+    g_rec.encoder = &g_list;
+    g_rec.cmd = g_list.commands;
+    forget();
+    return true;
+}
+
+void compute(WGPUComputePipeline pipeline, WGPUBindGroup const *groups, std::uint32_t count, std::uint32_t offset, std::uint32_t x, std::uint32_t y) {
+    if (!pipeline || !pipeline->ready) {
+        ++g_rec.encoder->device->skipped;
+        return;
+    }
+    if (!x || !y) return;
+    if (g_rec.program != pipeline) {
+        time_end();
+        time_begin(pipeline->entry_point);
+        const DkShader *shader = &pipeline->shader;
+        dkCmdBufBindShaders(g_rec.cmd, DkStageFlag_Compute, &shader, 1);
+        g_rec.program = pipeline;
+    }
+    for (std::uint32_t i = 0; i < count; ++i) bind(groups[i], true, offset);
+    ++g_rec.encoder->device->dispatches;
+    dkCmdBufDispatchCompute(g_rec.cmd, x, y, 1);
+    if (heavy_barrier()) dkCmdBufBarrier(g_rec.cmd, DkBarrier_Full, 31u);
+    else dkCmdBufBarrier(g_rec.cmd, DkBarrier_Primitives, after_compute());
+}
+
+void targets(WGPUTextureView color, WGPUTextureView depth) {
+    g_rec.no_target = !color || !depth || !color->image || !depth->image;
+    if (g_rec.no_target) return;
+    time_end();
+    g_rec.program = nullptr;  // so that the compute work after the draws is timed on its own again
+    ++g_rec.encoder->device->passes;
+    const DkImageView *color_view = &color->image->view;
+    dkCmdBufBindRenderTargets(g_rec.cmd, &color_view, 1, &depth->image->view);
+    if (!g_rec.set_up) {
+        const DkViewport whole{0.0f, 0.0f, static_cast<float>(color->width), static_cast<float>(color->height), 0.0f, 1.0f};
+        dkCmdBufSetViewports(g_rec.cmd, 0, &whole, 1);
+        dkCmdBufBindVtxAttribState(g_rec.cmd, nullptr, 0);
+        dkCmdBufBindVtxBufferState(g_rec.cmd, nullptr, 0);
+        g_rec.set_up = true;
+    }
+}
+
+void draw(WGPURenderPipeline pipeline, WGPUBindGroup group, std::uint32_t offset, const Box &box, float blend, std::uint32_t vertices, std::uint32_t first) {
+    if (g_rec.no_target || !pipeline || !pipeline->ready || !vertices) return;
+    if (g_rec.mark == ~0u) time_begin("draw " + pipeline->fragment_entry);
+    if (g_rec.state != pipeline) {
+        const WGPURenderPipelineImpl *was = g_rec.state;
+        if (!was || pipeline->vertex_entry != was->vertex_entry || pipeline->fragment_entry != was->fragment_entry) {
+            const DkShader *shaders[] = {&pipeline->vertex, &pipeline->fragment};
+            dkCmdBufBindShaders(g_rec.cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, shaders, 2);
+        }
+        if (!was) {  // every pipeline of the drawing has these two alike
+            dkCmdBufBindRasterizerState(g_rec.cmd, &pipeline->rasterizer);
+            dkCmdBufBindMultisampleState(g_rec.cmd, &pipeline->multisample);
+        }
+        if (!was || std::memcmp(&was->color, &pipeline->color, sizeof was->color)) dkCmdBufBindColorState(g_rec.cmd, &pipeline->color);
+        if (!was || std::memcmp(&was->write, &pipeline->write, sizeof was->write)) dkCmdBufBindColorWriteState(g_rec.cmd, &pipeline->write);
+        if (!was || std::memcmp(&was->depth, &pipeline->depth, sizeof was->depth)) dkCmdBufBindDepthStencilState(g_rec.cmd, &pipeline->depth);
+        if (!was || was->blends.size() != pipeline->blends.size() ||
+            std::memcmp(was->blends.data(), pipeline->blends.data(), was->blends.size() * sizeof(dk::BlendState)))
+            bind_blends(g_rec.cmd, *pipeline);
+        g_rec.state = pipeline;
+    }
+    bind(group, false, offset);
+    if (changed(g_rec.scissor, box)) {
+        const DkScissor scissor{static_cast<std::uint32_t>(box.x0), static_cast<std::uint32_t>(box.y0), static_cast<std::uint32_t>(box.x1 - box.x0 + 1),
+                                static_cast<std::uint32_t>(box.y1 - box.y0 + 1)};
+        dkCmdBufSetScissors(g_rec.cmd, 0, &scissor, 1);
+    }
+    if (!g_rec.blend_known || g_rec.blend != blend) {
+        dkCmdBufSetBlendConst(g_rec.cmd, blend, blend, blend, blend);
+        g_rec.blend = blend;
+        g_rec.blend_known = true;
+    }
+    ++g_rec.encoder->device->draws;
+    dkCmdBufDraw(g_rec.cmd, pipeline->primitive, vertices, 1, first, 0);
+}
+
+void targets_done() {
+    if (heavy_barrier()) dkCmdBufBarrier(g_rec.cmd, DkBarrier_Full, 31u);
+    else dkCmdBufBarrier(g_rec.cmd, DkBarrier_Fragments, DkInvalidateFlags_Image);
+    time_end();
+}
+
+void copy(WGPUBuffer from, std::uint64_t from_offset, WGPUBuffer to, std::uint64_t to_offset, std::uint32_t bytes) {
+    if (!from || !to || !bytes) return;
+    if (to->probe) dkCmdBufBarrier(g_rec.cmd, DkBarrier_Full, 0);
+    dkCmdBufCopyBuffer(g_rec.cmd, from->memory->gpu + from_offset, to->memory->gpu + to_offset, bytes);
+    if (to->probe) dkCmdBufBarrier(g_rec.cmd, DkBarrier_Full, 0);
+}
+
+void screen(WGPUSurface s, WGPURenderPipeline pipeline, WGPUBindGroup group, float x, float y, float width, float height) {
+    const std::shared_ptr<Image> image = s && s->acquired ? s->swapchain.current() : nullptr;
+    if (!image || !pipeline || !pipeline->ready) return;
+    time_end();
+    ++g_rec.encoder->device->passes;
+    time_begin("screen " + pipeline->fragment_entry);
+    const DkImageView *view = &image->view;
+    dkCmdBufBindRenderTargets(g_rec.cmd, &view, 1, nullptr);
+    dkCmdBufClearColorFloat(g_rec.cmd, 0, DkColorMask_RGBA, 0.0f, 0.0f, 0.0f, 1.0f);
+    const DkViewport viewport{x, y, width, height, 0.0f, 1.0f};
+    dkCmdBufSetViewports(g_rec.cmd, 0, &viewport, 1);
+    if (!g_rec.set_up) {
+        dkCmdBufBindVtxAttribState(g_rec.cmd, nullptr, 0);
+        dkCmdBufBindVtxBufferState(g_rec.cmd, nullptr, 0);
+    }
+    g_rec.set_up = false;  // a later targets() puts the images' viewport back
+    g_rec.no_target = false;
+    draw(pipeline, group, 0, {0, 0, static_cast<int>(image->width) - 1, static_cast<int>(image->height) - 1}, 0.0f, 3, 0);
+    if (pipeline->fragment_entry == "fs") note_blit(group);
+    draw_overlay(g_rec.cmd, image.get(), image->width, image->height);
+    targets_done();
+}
+
+void send() {
+    time_end();
+    static std::uint32_t lists = 0;
+    if (++lists % 3000 == 0) {
+        std::fprintf(stderr, "[deko] last 3000 lists: %.1f bindings a list sent, %.1f left out because they were there already\n", static_cast<double>(g_rec.sent) / 3000,
+                     static_cast<double>(g_rec.kept) / 3000);
+        g_rec.sent = g_rec.kept = 0;
+    }
+    WGPUCommandBufferImpl list;
+    list.memory = std::move(g_list.memory);
+    list.list = dkCmdBufFinishList(g_rec.cmd);
+    g_list.commands = nullptr;
+    g_rec.encoder = nullptr;
+    g_rec.cmd = nullptr;
+    WGPUCommandBuffer one = &list;
+    send_lists(g_list.device, 1, &one);
+    g_lock.unlock();
+}
+
+}  // namespace ps2::gs::gpu::deko::frame

@@ -99,3 +99,18 @@ saves/restores x20..x28 for its caller. Static result on one unit (33.9k instruc
 Console, Tekken 5 story fight, `PS2_PARTS=1`: median 55.8 fps (45 s, range 52.9-60.2) against 54-59 for the build without it; "game code" stays 70 % of the emulation thread.
 Picture identical. Conclusion: the generated code is not limited by context loads and stores (an A57 forwards them well); do not build the budget pin or a back end for this reason.
 Note: the PGO profile of the current tree is already stale for the big units (`-Wcoverage-mismatch` says 3466 arcs against 3635 for unit_0001), so a fresh profile is worth trying separately.
+
+### Step result: the film decoder written by hand, 2026-12-22
+
+Why: on the console (build 8, `logs/2026-12-22-build8`, CPU 1020 MHz, `PS2_PARTS=1`) the opening film ran at 32-43 frames a second: about 53 ms a film picture where
+40 are allowed, of which video chip about 17, the game's film code about 19, IOP and sound about 6, needless waiting about 8. A film picture is 1,280 macroblocks, and the game's
+player (Sony's libmpeg) gives the chip about 3,000 commands for it.
+- `runtime/src/ipu/film.inl`: `_slice0`'s loop (00106B20) in one go: reading, prediction from the older pictures, transform, writing. Unusual cases go back to the game's code at any
+  macroblock. The game's clock is charged what its own loop takes (measured with `PS2_FILM_TIMES=1 PS2_EE_NATIVE=0`: 2,113 cycles a macroblock with a coded block, 1,512 without).
+- Colour conversion from main memory to main memory without the three buffers on the way (`convert_direct`), and in 16 bits on NEON (`convert.inl`). Transform: a short way for blocks with only the first coefficient.
+- `pace()` (host/window.cpp): a heavy film frame lost its time for good because the count restarted after 40 ms; during films five frames are now made good.
+- `PS2_FILM_NATIVE=0` turns the decoder off. `PS2_FILM_HASH=1` logs a sum of every picture that goes to the colour conversion.
+Checked on the PC: opening films 2,036 conversions, two recorded sessions 2,183 and 3,090: every sum the same with the decoder on and off, and no screen different (61, 111, 108 looked at). The same films with the NEON side
+run through `tests/neon_shim.hpp`: the same sums and screens. `bash scripts/film_convert_test.sh`: 1,085,684 transforms and 786,432 conversions, 0 differ. 11 of 1,305,538 macroblocks went back to the game's code.
+Speed on the PC (wall time of 1,800 film frames, best of three): 4.24 -> 2.54 ms a film picture, everything included. NOT yet measured on the console.
+Known, not from this change: the PC window crashes in wgpuQueueSubmit with `PS2_FAST_START=1;PS2_SHOW_FPS=1` (build 8's program too); SDL's `dummy` sound device takes sound too slowly and holds a window test at 34 frames a second.

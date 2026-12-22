@@ -2,6 +2,8 @@
 #include "ipu.hpp"
 #if defined(__aarch64__)
 #include <arm_neon.h>
+#elif defined(PS2_NEON_SHIM)
+#include "neon_shim.hpp"
 #endif
 
 #include "idct.hpp"
@@ -11,9 +13,11 @@
 
 #include "ps2/os.hpp"
 #include "ps2/state.hpp"
+#include "ps2/native_loops.hpp"
 #include "ps2/system.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -106,7 +110,28 @@ const Tables &tables() {
 
 enum Command { kBclr, kIdec, kBdec, kVdec, kFdec, kSetiq, kSetvq, kCsc, kPack, kSetth };
 
-std::vector<std::uint8_t> g_in;
+// The bytes that wait for the decoder. Taken away at the front and added at the back many thousand times a picture, 16 at a time: the front
+// is only a position, and what is left moves to the start of the buffer when its end is reached.
+struct Input {
+    std::vector<std::uint8_t> bytes = std::vector<std::uint8_t>(4096);
+    std::size_t first = 0, last = 0;
+    std::size_t size() const { return last - first; }
+    const std::uint8_t *data() const { return bytes.data() + first; }
+    std::uint8_t operator[](std::size_t i) const { return bytes[first + i]; }
+    void clear() { first = last = 0; }
+    void drop(std::size_t n) { first += n; }
+    std::uint8_t *room(std::size_t n) {  // where n more bytes go; added() makes them count
+        if (last + n > bytes.size()) [[unlikely]] {
+            std::memmove(bytes.data(), bytes.data() + first, size());
+            last -= first, first = 0;
+            if (last + n > bytes.size()) bytes.resize((last + n) * 2);
+        }
+        return bytes.data() + last;
+    }
+    void added(std::size_t n) { last += n; }
+    void add(const std::uint8_t *p, std::size_t n) { std::memcpy(room(n), p, n), last += n; }
+};
+Input g_in;
 std::size_t g_bit = 0;
 std::vector<std::uint8_t> g_out;
 std::size_t g_out_pos = 0;
@@ -142,10 +167,10 @@ std::size_t g_dump_pos = 0;
 void dump_bits_to(std::size_t end);
 
 bool pull() {
-    std::uint8_t q[16];
+    std::uint8_t *const q = g_in.room(16);
     if (!dmac::ipu_pull(q)) return false;
     dump_input(q, 16);
-    g_in.insert(g_in.end(), q, q + 16);
+    g_in.added(16);
     return true;
 }
 
@@ -231,12 +256,20 @@ void commit() {
     if (!drop) return;  // nothing to drop: the rest below would do nothing (most commands use only a few bits)
     if (!g_csc_active) dump_bits_to(drop);
     g_dump_pos = g_dump_pos > drop ? g_dump_pos - drop : 0;
-    g_in.erase(g_in.begin(), g_in.begin() + static_cast<std::ptrdiff_t>(drop));
+    g_in.drop(drop);
     g_bit -= drop * 8;
 }
 
 void top_up() {
-    while (g_in.size() < kFifoBytes && pull()) {}
+    while (g_in.size() < kFifoBytes) {
+        std::uint8_t *const q = g_in.room(kFifoBytes);
+        if (const std::size_t n = dmac::ipu_pull_run(q, (kFifoBytes - g_in.size() + 15) / 16)) {
+            dump_input(q, n * 16);
+            g_in.added(n * 16);
+        } else if (!pull()) {
+            break;
+        }
+    }
 }
 
 unsigned dc_precision() { return (g_ctrl >> 16) & 3u; }
@@ -421,9 +454,11 @@ void decode_block(std::int16_t *out, int channel, bool intra, std::uint32_t qsc)
 void decode_macroblock(std::int16_t *raw, bool intra, bool field, bool dc_reset, std::uint32_t qsc) {
     const unsigned cbp = intra ? 0x3Fu : decode(tables().cbp) & 0xFFu;
     if (dc_reset) g_dc[0] = g_dc[1] = g_dc[2] = static_cast<std::int16_t>(128 << dc_precision());
-    std::int16_t blocks[6][64] = {};
-    for (int b = 0; b < 6; ++b)
+    alignas(16) std::int16_t blocks[6][64];
+    for (int b = 0; b < 6; ++b) {
         if (cbp & (32u >> b)) decode_block(blocks[b], b < 4 ? 0 : b - 3, intra, qsc);
+        else std::memset(blocks[b], 0, sizeof blocks[b]);
+    }
     for (int i = 0; i < 8; ++i) {
         const int top = field ? 2 * i : i, bottom = field ? 2 * i + 1 : i + 8;
         std::memcpy(raw + top * 16, blocks[0] + i * 8, 16);
@@ -435,157 +470,12 @@ void decode_macroblock(std::int16_t *raw, bool intra, bool field, bool dc_reset,
     std::memcpy(raw + 320, blocks[5], 128);
 }
 
-// The colour conversion of one 16 x 16 macroblock (4:2:0 in, RGB32 or RGB16 out), written straight to the output. The formulas are the
-// plain ones; the chroma terms are worked out once per chroma sample instead of once per pixel, and the output is a template choice.
-template <bool Rgb16>
-void convert_block(const std::uint8_t *raw, std::uint8_t *dst) {
-    const int th0 = g_th0, th1 = g_th1;
-    for (int y = 0; y < 16; ++y) {
-        const std::uint8_t *luma = raw + y * 16, *cb_row = raw + 256 + (y / 2) * 8, *cr_row = raw + 320 + (y / 2) * 8;
-        for (int x = 0; x < 16; x += 2) {
-            const int cb = cb_row[x / 2] - 128, cr = cr_row[x / 2] - 128;
-            const int add_r = 204 * cr + 64, add_g = -50 * cb - 104 * cr + 64, add_b = 258 * cb + 64;
-            for (int k = 0; k < 2; ++k) {
-                const int lum = 149 * std::max(0, luma[x + k] - 16);
-                const int r = std::clamp((lum + add_r) >> 7, 0, 255);
-                const int g = std::clamp((lum + add_g) >> 7, 0, 255);
-                const int b = std::clamp((lum + add_b) >> 7, 0, 255);
-                int a = 0x80;
-                if (r < th0 && g < th0 && b < th0) a = 0;
-                else if (r < th1 && g < th1 && b < th1) a = 0x40;
-                if constexpr (Rgb16) {
-                    const std::uint16_t p = static_cast<std::uint16_t>((r >> 3) | ((g >> 3) << 5) | ((b >> 3) << 10) | (a & 0x80 ? 0x8000 : 0));
-                    std::memcpy(dst, &p, 2);
-                    dst += 2;
-                } else {
-                    dst[0] = static_cast<std::uint8_t>(r);
-                    dst[1] = static_cast<std::uint8_t>(g);
-                    dst[2] = static_cast<std::uint8_t>(b);
-                    dst[3] = static_cast<std::uint8_t>(a);
-                    dst += 4;
-                }
-            }
-        }
-    }
-}
-
-#if defined(__AVX2__)
-// The same conversion eight pixels at a time (integer arithmetic only, so the same values in every pixel, checked against the plain
-// version above on random macroblocks and thresholds). One row of 16 pixels is two vectors; the chroma terms are shared by two pixels.
-template <bool Rgb16>
-void convert_block_avx2(const std::uint8_t *raw, std::uint8_t *dst) {
-    const __m256i th0 = _mm256_set1_epi32(g_th0), th1 = _mm256_set1_epi32(g_th1);
-    const __m256i zero = _mm256_setzero_si256(), c255 = _mm256_set1_epi32(255), c128 = _mm256_set1_epi32(128);
-    const __m256i first_four = _mm256_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3), last_four = _mm256_setr_epi32(4, 4, 5, 5, 6, 6, 7, 7);
-    const __m256i a_full = _mm256_set1_epi32(0x80), a_half = _mm256_set1_epi32(0x40);
-    for (int y = 0; y < 16; ++y) {
-        const std::uint8_t *luma = raw + y * 16;
-        const __m256i cb8 = _mm256_sub_epi32(_mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(raw + 256 + (y / 2) * 8))), c128);
-        const __m256i cr8 = _mm256_sub_epi32(_mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(raw + 320 + (y / 2) * 8))), c128);
-        __m256i out[2];
-        for (int half = 0; half < 2; ++half) {
-            const __m256i pick = half ? last_four : first_four;
-            const __m256i cb = _mm256_permutevar8x32_epi32(cb8, pick), cr = _mm256_permutevar8x32_epi32(cr8, pick);
-            const __m256i sixty4 = _mm256_set1_epi32(64);
-            const __m256i add_r = _mm256_add_epi32(_mm256_mullo_epi32(cr, _mm256_set1_epi32(204)), sixty4);
-            const __m256i add_g = _mm256_add_epi32(_mm256_add_epi32(_mm256_mullo_epi32(cb, _mm256_set1_epi32(-50)), _mm256_mullo_epi32(cr, _mm256_set1_epi32(-104))), sixty4);
-            const __m256i add_b = _mm256_add_epi32(_mm256_mullo_epi32(cb, _mm256_set1_epi32(258)), sixty4);
-            const __m256i y8 = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(luma + half * 8)));
-            const __m256i lum = _mm256_mullo_epi32(_mm256_max_epi32(_mm256_sub_epi32(y8, _mm256_set1_epi32(16)), zero), _mm256_set1_epi32(149));
-            const __m256i r = _mm256_min_epi32(_mm256_max_epi32(_mm256_srai_epi32(_mm256_add_epi32(lum, add_r), 7), zero), c255);
-            const __m256i g = _mm256_min_epi32(_mm256_max_epi32(_mm256_srai_epi32(_mm256_add_epi32(lum, add_g), 7), zero), c255);
-            const __m256i b = _mm256_min_epi32(_mm256_max_epi32(_mm256_srai_epi32(_mm256_add_epi32(lum, add_b), 7), zero), c255);
-            const __m256i below0 = _mm256_and_si256(_mm256_and_si256(_mm256_cmpgt_epi32(th0, r), _mm256_cmpgt_epi32(th0, g)), _mm256_cmpgt_epi32(th0, b));
-            const __m256i below1 = _mm256_and_si256(_mm256_and_si256(_mm256_cmpgt_epi32(th1, r), _mm256_cmpgt_epi32(th1, g)), _mm256_cmpgt_epi32(th1, b));
-            const __m256i a = _mm256_andnot_si256(below0, _mm256_blendv_epi8(a_full, a_half, below1));
-            if constexpr (Rgb16) {
-                const __m256i p = _mm256_or_si256(
-                    _mm256_or_si256(_mm256_srli_epi32(r, 3), _mm256_slli_epi32(_mm256_srli_epi32(g, 3), 5)),
-                    _mm256_or_si256(_mm256_slli_epi32(_mm256_srli_epi32(b, 3), 10), _mm256_slli_epi32(_mm256_and_si256(a, a_full), 8)));
-                out[half] = p;
-            } else {
-                out[half] = _mm256_or_si256(_mm256_or_si256(r, _mm256_slli_epi32(g, 8)), _mm256_or_si256(_mm256_slli_epi32(b, 16), _mm256_slli_epi32(a, 24)));
-            }
-        }
-        if constexpr (Rgb16) {
-            const __m256i packed = _mm256_permute4x64_epi64(_mm256_packus_epi32(out[0], out[1]), 0xD8);
-            _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst), packed);
-            dst += 32;
-        } else {
-            _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst), out[0]);
-            _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst + 32), out[1]);
-            dst += 64;
-        }
-    }
-}
-#endif
-
-#if defined(__aarch64__)
-// The same integer conversion four pixels at a time on NEON (PS2_IPU_CHECK=1 compares each block with convert_block).
-template <bool Rgb16>
-void convert_block_neon(const std::uint8_t *raw, std::uint8_t *dst) {
-    const int32x4_t th0 = vdupq_n_s32(g_th0), th1 = vdupq_n_s32(g_th1);
-    const int32x4_t zero = vdupq_n_s32(0), c255 = vdupq_n_s32(255), c128 = vdupq_n_s32(128), sixty4 = vdupq_n_s32(64), c16 = vdupq_n_s32(16);
-    const uint32x4_t a_full = vdupq_n_u32(0x80), a_half = vdupq_n_u32(0x40);
-    const auto four = [&](int32x4_t lum, int32x4_t cb, int32x4_t cr, std::uint8_t *out) {
-        const int32x4_t add_r = vaddq_s32(vmulq_n_s32(cr, 204), sixty4);
-        const int32x4_t add_g = vaddq_s32(vaddq_s32(vmulq_n_s32(cb, -50), vmulq_n_s32(cr, -104)), sixty4);
-        const int32x4_t add_b = vaddq_s32(vmulq_n_s32(cb, 258), sixty4);
-        const int32x4_t r = vminq_s32(vmaxq_s32(vshrq_n_s32(vaddq_s32(lum, add_r), 7), zero), c255);
-        const int32x4_t g = vminq_s32(vmaxq_s32(vshrq_n_s32(vaddq_s32(lum, add_g), 7), zero), c255);
-        const int32x4_t b = vminq_s32(vmaxq_s32(vshrq_n_s32(vaddq_s32(lum, add_b), 7), zero), c255);
-        const uint32x4_t below0 = vandq_u32(vandq_u32(vcltq_s32(r, th0), vcltq_s32(g, th0)), vcltq_s32(b, th0));
-        const uint32x4_t below1 = vandq_u32(vandq_u32(vcltq_s32(r, th1), vcltq_s32(g, th1)), vcltq_s32(b, th1));
-        const uint32x4_t a = vbicq_u32(vbslq_u32(below1, a_half, a_full), below0);
-        const uint32x4_t ur = vreinterpretq_u32_s32(r), ug = vreinterpretq_u32_s32(g), ub = vreinterpretq_u32_s32(b);
-        if constexpr (Rgb16) {
-            const uint32x4_t p = vorrq_u32(vorrq_u32(vshrq_n_u32(ur, 3), vshlq_n_u32(vshrq_n_u32(ug, 3), 5)),
-                                           vorrq_u32(vshlq_n_u32(vshrq_n_u32(ub, 3), 10), vshlq_n_u32(vandq_u32(a, a_full), 8)));
-            vst1_u16(reinterpret_cast<std::uint16_t *>(out), vmovn_u32(p));
-        } else {
-            vst1q_u32(reinterpret_cast<std::uint32_t *>(out), vorrq_u32(vorrq_u32(ur, vshlq_n_u32(ug, 8)), vorrq_u32(vshlq_n_u32(ub, 16), vshlq_n_u32(a, 24))));
-        }
-    };
-    constexpr int kBytes = Rgb16 ? 2 : 4;
-    for (int y = 0; y < 16; ++y) {
-        const std::uint8_t *luma = raw + y * 16;
-        const uint16x8_t cb16 = vmovl_u8(vld1_u8(raw + 256 + (y / 2) * 8)), cr16 = vmovl_u8(vld1_u8(raw + 320 + (y / 2) * 8));
-        const uint16x8_t y16 = vmovl_u8(vld1_u8(luma)), y16b = vmovl_u8(vld1_u8(luma + 8));
-        const auto lumv = [&](uint16x4_t v) { return vmulq_n_s32(vmaxq_s32(vsubq_s32(vreinterpretq_s32_u32(vmovl_u16(v)), c16), zero), 149); };
-        const int32x4_t cb_lo = vsubq_s32(vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(cb16))), c128), cb_hi = vsubq_s32(vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(cb16))), c128);
-        const int32x4_t cr_lo = vsubq_s32(vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(cr16))), c128), cr_hi = vsubq_s32(vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(cr16))), c128);
-        four(lumv(vget_low_u16(y16)), vzip1q_s32(cb_lo, cb_lo), vzip1q_s32(cr_lo, cr_lo), dst);
-        four(lumv(vget_high_u16(y16)), vzip2q_s32(cb_lo, cb_lo), vzip2q_s32(cr_lo, cr_lo), dst + 4 * kBytes);
-        four(lumv(vget_low_u16(y16b)), vzip1q_s32(cb_hi, cb_hi), vzip1q_s32(cr_hi, cr_hi), dst + 8 * kBytes);
-        four(lumv(vget_high_u16(y16b)), vzip2q_s32(cb_hi, cb_hi), vzip2q_s32(cr_hi, cr_hi), dst + 12 * kBytes);
-        dst += 16 * kBytes;
-    }
-}
-#endif
+#include "convert.inl"
 
 void convert(const std::uint8_t *raw, bool rgb16) {
     const std::size_t at = g_out.size();
     g_out.resize(at + (rgb16 ? 512 : 1024));
-#if defined(__AVX2__)
-    if (rgb16) convert_block_avx2<true>(raw, g_out.data() + at);
-    else convert_block_avx2<false>(raw, g_out.data() + at);
-#elif defined(__aarch64__)
-    if (rgb16) convert_block_neon<true>(raw, g_out.data() + at);
-    else convert_block_neon<false>(raw, g_out.data() + at);
-    static const bool check = std::getenv("PS2_IPU_CHECK") != nullptr;
-    if (check) {
-        static unsigned long calls = 0, bad = 0;
-        std::uint8_t ref[1024];
-        if (rgb16) convert_block<true>(raw, ref);
-        else convert_block<false>(raw, ref);
-        ++calls;
-        if (std::memcmp(ref, g_out.data() + at, rgb16 ? 512 : 1024) && ++bad <= 5) std::fprintf(stderr, "[ipu check] convert differs (call %lu, rgb16 %d)\n", calls, rgb16 ? 1 : 0);
-        if ((calls & 0xFFFFF) == 0) std::fprintf(stderr, "[ipu check] convert: %lu calls, %lu differ\n", calls, bad);
-    }
-#else
-    if (rgb16) convert_block<true>(raw, g_out.data() + at);
-    else convert_block<false>(raw, g_out.data() + at);
-#endif
+    convert_to(raw, rgb16, g_out.data() + at);
 }
 
 void emit_raw16(const std::int16_t *raw) {
@@ -683,6 +573,45 @@ bool run_idec() {
     }
 }
 
+// PS2_FILM_HASH=1: a sum of the macroblocks each colour conversion takes in (film.inl)
+bool hash_pictures() {
+    static const bool on = std::getenv("PS2_FILM_HASH") != nullptr;
+    return on;
+}
+std::uint64_t g_hash = 14695981039346656037ull;
+void add_to_hash(const std::uint8_t *raw) {
+    for (int i = 0; i < 384; ++i) g_hash = (g_hash ^ raw[i]) * 1099511628211ull;
+}
+void end_hash(std::uint32_t cmd) {
+    static int pictures = 0;
+    std::fprintf(stderr, "[film] conversion %d of %u: %016llX\n", ++pictures, cmd & 0x7FFu, static_cast<unsigned long long>(g_hash));
+    g_hash = 14695981039346656037ull;
+}
+
+// One macroblock of a colour conversion from main memory to main memory, where both channels are in the middle of it (a film's picture is
+// one such run; the long way takes it through three buffers). What the IPU has already taken in comes first. False: nothing done.
+bool convert_direct(bool rgb16) {
+    static const bool dumping = std::getenv("PS2_DUMP_IPU") != nullptr;
+    const std::size_t held = g_in.size() - std::min(g_bit / 8, g_in.size());
+    if (dumping || (g_bit & 7u) || held >= 384 || (held & 15u) || g_count < 2 || g_out_held || !g_out.empty()) return false;
+    const std::size_t bytes = rgb16 ? 512 : 1024;
+    if (!dmac::ipu_room(384 - held, bytes)) return false;
+    const std::uint8_t *from = dmac::ipu_pull_direct(384 - held);
+    std::uint8_t *const to = dmac::ipu_push_direct(bytes);
+    std::uint8_t raw[384];
+    if (held) {
+        std::memcpy(raw, g_in.data() + g_bit / 8, held);
+        std::memcpy(raw + held, from, 384 - held);
+        from = raw;
+    }
+    g_in.clear();
+    g_bit = 0;
+    if (hash_pictures()) add_to_hash(from);
+    convert_to(from, rgb16, to);
+    g_out_qwords += bytes / 16;
+    return true;
+}
+
 bool run_command() {
     const std::uint32_t cmd = g_command;
     switch (cmd >> 28) {
@@ -772,9 +701,14 @@ bool run_command() {
         dump_bits_to((g_bit + 7) / 8);
         g_csc_active = true;
         while (g_count) {
+            if (convert_direct((cmd >> 27) & 1u)) {
+                --g_count;
+                continue;
+            }
             std::uint8_t raw[384];
             const bool ok = atomic([&] {
                 get_bytes(raw, sizeof raw);
+                if (hash_pictures()) add_to_hash(raw);
                 convert(raw, (cmd >> 27) & 1u);
             });
             if (!ok) {
@@ -785,6 +719,7 @@ bool run_command() {
             commit();
             --g_count;
         }
+        if (hash_pictures()) end_hash(cmd);
         g_csc_active = false;
         g_dump_pos = (g_bit + 7) / 8;
         return true;
@@ -836,6 +771,8 @@ void step() {
     }
     top_up();
 }
+
+#include "film.inl"
 
 // PS2_TRACE_IPU or PS2_TRACE_DMA: what becomes of a held fromIPU end, and IPU resets (#146: the logo's held end never showed up)
 bool trace_hold() {
@@ -981,7 +918,7 @@ void write32(std::uint32_t a, std::uint32_t v) {
         if (a >= 0x10007010u && a < 0x10007020u) {
             const std::uint8_t *bytes = reinterpret_cast<const std::uint8_t *>(&v);
             dump_input(bytes, 4);
-            g_in.insert(g_in.end(), bytes, bytes + 4);
+            g_in.add(bytes, 4);
             step();
         }
         break;
@@ -991,7 +928,7 @@ void write32(std::uint32_t a, std::uint32_t v) {
 void write_fifo(const std::uint8_t *qword) {
     part::Scope mark(part::kIpu);
     dump_input(qword, 16);
-    g_in.insert(g_in.end(), qword, qword + 16);
+    g_in.add(qword, 16);
     step();
 }
 
@@ -1014,10 +951,13 @@ void dma_started(int channel) {
 }
 
 std::uint64_t decode_commands() {
-    return g_commands[kIdec] + g_commands[kBdec] + g_commands[kVdec] + g_commands[kFdec] + g_commands[kCsc];
+    return g_film_blocks + g_commands[kIdec] + g_commands[kBdec] + g_commands[kVdec] + g_commands[kFdec] + g_commands[kCsc];
 }
 
+bool strip(Cpu &c) { return film_strip(c); }
+
 void stats() {
+    if (g_film_turns) std::fprintf(stderr, "[film] %llu macroblocks decoded here, in %llu goes\n", g_film_blocks, g_film_turns);
     std::fprintf(stderr, "[ipu] commands:");
     for (int i = 0; i < 16; ++i)
         if (g_commands[i]) std::fprintf(stderr, " %X:%llu", i, static_cast<unsigned long long>(g_commands[i]));
@@ -1032,7 +972,9 @@ namespace ps2::ipu {
 
 void state(ps2::state::Stream &s) {
     s.tag("ipu");
-    s.vec(g_in);
+    std::vector<std::uint8_t> in(g_in.data(), g_in.data() + g_in.size());
+    s.vec(in);
+    if (s.loading()) g_in.clear(), g_in.add(in.data(), in.size());
     s.size(g_bit);
     s.vec(g_out);
     s.size(g_out_pos);
@@ -1064,3 +1006,5 @@ void state(ps2::state::Stream &s) {
 }
 
 }
+
+namespace ps2::native { bool film_strip(Cpu &c) { return ipu::strip(c); } }

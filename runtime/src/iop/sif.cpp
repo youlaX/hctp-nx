@@ -205,6 +205,7 @@ std::uint32_t acquire_iop_rpc_packet(std::uint32_t reply) {
         g_iop_rpc_next_packet = (slot + 1) % kIopRpcPacketCount;
         const std::uint32_t address = g_iop_rpc_packets + slot * kIopRpcPacketSize;
         std::memset(iop::ram_ptr(address), 0, kIopRpcPacketSize);
+        iop::ram_written(address, kIopRpcPacketSize);
         return address;
     }
     std::fprintf(stderr, "[sif:iop-rpc] no free IOP request packet\n");
@@ -701,6 +702,7 @@ void command(std::uint32_t src, std::uint32_t size) {
             break;
         }
         std::memcpy(iop::ram_ptr(kCmdBuffer), packet, std::min<std::uint32_t>(size, 0x400u));
+        iop::ram_written(kCmdBuffer, 0x400);
         iop::kernel::call_guest(it->second.handler, kCmdBuffer, it->second.data);
         break;
     }
@@ -825,6 +827,7 @@ void start_request(iop::Cpu &c, iop::kernel::Thread &t, const Request &request, 
     if (s.buf && !request.data.empty()) {
         iop::watch_copy("RPC data", s.buf, 0, static_cast<std::uint32_t>(request.data.size()), 0);
         std::memcpy(iop::ram_ptr(s.buf), request.data.data(), request.data.size());
+        iop::ram_written(s.buf, request.data.size());
     }
     t.rpc_server = server;
     g_held_calls[server] = request.call;
@@ -1153,6 +1156,7 @@ void install_iop_side() {
         const std::uint32_t src = arg(c, 1), dst = arg(c, 2), size = arg(c, 3);
         iop::watch_copy("sceSifGetOtherData", dst, src, size, c.r[31]);
         std::memcpy(iop::ram_ptr(dst), g_ram + (src & (kRamSize - 1)), fit_copy("sceSifGetOtherData", src, dst, size));
+        iop::ram_written(dst, size);
         c.r[2] = 0;
     });
     def("sifcmd", 24, "sceSifRemoveRpc", [](iop::Cpu &c) {
@@ -1568,6 +1572,7 @@ void install_servers() {
                 std::vector<std::uint8_t> buffer(64u << 10);
                 for (int got; (got = iop::io::read(fd, buffer.data(), static_cast<std::uint32_t>(buffer.size()))) > 0; address += static_cast<std::uint32_t>(got))
                     for (int i = 0; i < got; ++i) *iop::ram_ptr(address + static_cast<std::uint32_t>(i)) = buffer[static_cast<std::size_t>(i)];
+                iop::ram_written(0, iop::kRamSize);
                 iop::io::close(fd);
                 result = 0;
             }
@@ -1671,6 +1676,7 @@ std::uint32_t set_dma(std::uint32_t transfers, std::uint32_t count) {
             // A source in the scratchpad ends with its 16 KiB, not with main RAM
             if (src_in_spr) moved = std::min<std::uint32_t>(moved, kScratchpadSize - (src_address & (kScratchpadSize - 1)));
             std::memcpy(iop::ram_ptr(dst), ee_ptr(src_address), moved);
+            iop::ram_written(dst, moved);
             release_iop_rpc_packet(dst);
         }
     }

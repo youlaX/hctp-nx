@@ -1052,9 +1052,18 @@ void install_live() {
     }
 }
 
+std::uint64_t time_stamp();
+static std::uint64_t g_kick_ticks = 0;  // spent in kick() since the running program started (PS2_VU_TIME)
 void kick(int unit, std::uint32_t address) {
     if (g_kick_log && unit == 1) g_kick_log->push_back(address);
     Unit u = unit_of(unit);
+    static const bool timed = std::getenv("PS2_VU_TIME") != nullptr;
+    if (timed) [[unlikely]] {  // PS2_VU_TIME counts the programs' own work: with one thread a kick draws its whole packet here
+        const std::uint64_t t0 = time_stamp();
+        xgkick(u, address);
+        g_kick_ticks += time_stamp() - t0;
+        return;
+    }
     xgkick(u, address);
 }
 
@@ -1336,6 +1345,12 @@ void run_entry(int unit, std::uint32_t pc) {
                 checking = false;
                 if (std::memcmp(&after, &g_vu1, sizeof after) != 0 || std::memcmp(run_mem, g_vu1_mem, sizeof run_mem) != 0 || run_kicks != reference_kicks) {
                     if (++mismatches <= 20) {
+                        for (int i = 0, shown = 0; i < 32 && shown < 2; ++i)
+                            if (std::memcmp(&after.vf[i], &g_vu1.vf[i], 16) != 0) {
+                                ++shown;
+                                std::fprintf(stderr, "[vu-check]   vf%d compiled %08X %08X %08X %08X, interpreter %08X %08X %08X %08X\n", i, after.vf[i].w[0], after.vf[i].w[1], after.vf[i].w[2], after.vf[i].w[3],
+                                             g_vu1.vf[i].w[0], g_vu1.vf[i].w[1], g_vu1.vf[i].w[2], g_vu1.vf[i].w[3]);
+                            }
                         int vf = -1;
                         for (int i = 0; i < 32 && vf < 0; ++i)
                             if (std::memcmp(&after.vf[i], &g_vu1.vf[i], 16) != 0) vf = i;
@@ -1370,9 +1385,10 @@ void run_entry(int unit, std::uint32_t pc) {
             }
             static const bool timed = std::getenv("PS2_VU_TIME") != nullptr;
             if (timed) {
+                g_kick_ticks = 0;
                 const std::uint64_t t0 = time_stamp();
                 fn(g_vu1, g_vu1_mem);
-                time_note(g_entries[(pc & 16383u) >> 3].key, time_stamp() - t0);
+                time_note(g_entries[(pc & 16383u) >> 3].key, time_stamp() - t0 - g_kick_ticks);
                 return;
             }
             if (jit && jit != fn && ++sampled % 32 == 0) check_jit(fn, jit);

@@ -395,4 +395,15 @@ void Menu::draw_note(int window_width, int window_height, const std::string &tex
     c.text(pad * s, pad * s, s, text, kTitle);
 }
 
+void Menu::draw_fps(int window_height, int fps, int full, Picture &out) {
+    const std::string text = std::to_string(fps) + " FPS";
+    const int pad = 3, s = std::clamp(window_height / 360, 1, 6);
+    out.width = (2 * pad + 7 * 6 - 1) * s;  // as wide as "100 FPS", so the panel does not change its size
+    out.height = (2 * pad + 8) * s;
+    out.x = out.y = 4 * s;
+    out.rgba.assign(static_cast<std::size_t>(out.width) * out.height, rgba(12, 14, 20, 200));
+    const std::uint32_t color = fps * 100 >= full * 96 ? rgba(110, 230, 120, 255) : fps * 100 >= full * 80 ? kTitle : rgba(255, 110, 96, 255);
+    Canvas{out}.text((out.width - (static_cast<int>(text.size()) * 6 - 1) * s) / 2, pad * s, s, text, color);
+}
+
 }  // namespace quickmenu

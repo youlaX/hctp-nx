@@ -2,8 +2,14 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 
-#if defined(__AVX2__)
+#if defined(PS2_NEON_SHIM)
+#include "neon_shim.hpp"
+#include <cstdio>
+#include <cstdlib>
+#elif defined(__AVX2__)
 #include <immintrin.h>
 #endif
 #if defined(__aarch64__)
@@ -33,6 +39,19 @@ struct Cosines {
 const Cosines &tables() {
     static const Cosines t;
     return t;
+}
+
+// Only the first coefficient is there (every sixth block of a film): all 64 outputs are the same sum of one term, worked out once with
+// the operations of the plain version. False: there are others.
+inline bool only_first(const int *in, std::int16_t *out) {
+    std::uint64_t rest = static_cast<std::uint32_t>(in[1]);
+    std::uint64_t two;
+    for (int i = 2; i < 64; i += 2) std::memcpy(&two, in + i, 8), rest |= two;
+    if (rest) return false;
+    const Cosines &t = tables();
+    const double row = 0.0 + t.cosines_t[0][0] * static_cast<double>(in[0]), sum = 0.0 + t.cosines[0][0] * row;
+    std::fill(out, out + 64, static_cast<std::int16_t>(std::clamp(static_cast<int>(std::floor(sum + 0.5)), -256, 255)));
+    return true;
 }
 
 }  // namespace
@@ -72,7 +91,7 @@ void idct_plain(const int *in, std::int16_t *out) {
     }
 }
 
-#if defined(__AVX2__)
+#if defined(__AVX2__) && !defined(PS2_NEON_SHIM)
 
 // The same arithmetic as idct_plain, written out in AVX2: every output is the same chain of double multiplications and additions in the
 // same order (a multiplication and then an addition, never a fused one: the build uses -ffp-contract=off, and the intrinsics below are
@@ -84,6 +103,7 @@ void idct_plain(const int *in, std::int16_t *out) {
 //   std::floor, and clamping the whole-number double to -256..255 before turning it into an integer gives the same number as turning
 //   it into an integer and clamping after (every sum is far inside the int range: 64 terms of at most 2048 x 0.5).
 void idct(const int *in, std::int16_t *out) {
+    if (only_first(in, out)) return;
     const Cosines &t = tables();
     alignas(32) double rows[8][8];
     int live[8], live_rows = 0;
@@ -132,20 +152,22 @@ void idct(const int *in, std::int16_t *out) {
     }
 }
 
-#elif defined(__aarch64__)
+#elif defined(__aarch64__) || defined(PS2_NEON_SHIM)
 
 // The same arithmetic as idct_plain on the Switch's NEON: double multiplications and additions in the same order, started from +0.0, a
 // multiplication and then a separate addition (the build uses -ffp-contract=off), so every sum is the same double and the pixels are the
 // same. PS2_IPU_CHECK=1 compares every block with idct_plain and reports differences in the log.
 namespace {
 void idct_neon(const int *in, std::int16_t *out) {
+    if (only_first(in, out)) return;
     const Cosines &t = tables();
+    const uint16x8_t bits = {1, 2, 4, 8, 16, 32, 64, 128};
     alignas(16) double rows[8][8];
     int live[8], live_rows = 0;
     for (int v = 0; v < 8; ++v) {
         const int *row = in + v * 8;
-        unsigned mask = 0;
-        for (int u = 0; u < 8; ++u) mask |= static_cast<unsigned>(row[u] != 0) << u;
+        const int32x4_t left = vld1q_s32(row), right = vld1q_s32(row + 4);
+        unsigned mask = vaddvq_u16(vandq_u16(vcombine_u16(vmovn_u32(vtstq_s32(left, left)), vmovn_u32(vtstq_s32(right, right))), bits));
         if (!mask) continue;
         live[live_rows++] = v;
         float64x2_t a0 = vdupq_n_f64(0.0), a1 = a0, a2 = a0, a3 = a0;

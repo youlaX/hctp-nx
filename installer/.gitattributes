@@ -1,0 +1,2 @@
+# The page checks the release files against release/manifest.json, so git keeps them byte for byte.
+release/** -text

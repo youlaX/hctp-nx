@@ -22,6 +22,8 @@
 #include <stdexcept>
 #include <string>
 #include <functional>
+#include <string_view>
+#include <cmath>
 #include <map>
 #include <mutex>
 #include <cstdio>
@@ -30,6 +32,8 @@
 #include <vector>
 
 namespace ps2::vu { extern std::uint32_t g_trace_vu1_pc; void trace_dump(const char *path); }
+
+namespace ps2::intro { bool picture_held(); }
 
 namespace ps2::gs {
 
@@ -237,12 +241,21 @@ struct CachedDownload {
     std::vector<std::uint8_t> data;
     std::uint64_t used;
     std::uint64_t frame = 0;  // the frame the game last asked for this rectangle (frames_run)
+    std::uint64_t asked = 0;  // the same, set by the emulation thread's requests alone, and how many requests in a row came one a frame
+    std::uint32_t streak = 0;
 };
 
 // A cached download stands in for a fresh one only while the game reads the same rectangle every frame or so (the case the cache is
 // for: the answer is then one frame old). A read of a rectangle last asked for longer ago than this waits for the real contents:
 // Urban Reign reads its pause background once per pause, and the cache gave it the picture of the pause before.
 constexpr std::uint64_t kCacheFrames = 2;
+// And only once the game has done so for this many frames in a row, one read a frame. Here Comes the Pain puts each wrestler's skin
+// together at one place in graphics memory and reads it back, one wrestler right after the other: the second got the first one's skin
+// (coloured noise with the second one's palette). PS2_DOWNLOAD_STREAK=0 takes the copy at once, as before.
+std::uint32_t cache_streak() {
+    static const std::uint32_t n = std::getenv("PS2_DOWNLOAD_STREAK") ? static_cast<std::uint32_t>(std::max(0, std::atoi(std::getenv("PS2_DOWNLOAD_STREAK")))) : 8u;
+    return n;
+}
 
 std::mutex g_cache_mutex;
 std::vector<CachedDownload> g_download_cache;
@@ -267,6 +280,7 @@ void remember(const DownloadKey &key, const std::uint8_t *data, std::size_t byte
             g_download_cache.erase(std::min_element(g_download_cache.begin(), g_download_cache.end(),
                                                     [](const CachedDownload &a, const CachedDownload &b) { return a.used < b.used; }));
         it = g_download_cache.insert(g_download_cache.end(), CachedDownload{key, {}, 0});
+        it->asked = frames_run();
     }
     it->data.assign(data, data + bytes);
     it->used = ++g_cache_clock;
@@ -276,6 +290,30 @@ void remember(const DownloadKey &key, const std::uint8_t *data, std::size_t byte
 void forget(const DownloadKey &key) {
     std::lock_guard lock(g_cache_mutex);
     std::erase_if(g_download_cache, [&](const CachedDownload &c) { return c.key == key; });
+}
+
+// A depth read of a few pixels is a question about the picture, not a copy of it: Here Comes the Pain reads 4x4 and 2x2 pixels of depth
+// under each lens flare and camera flash to see whether something stands in front of it, and fades it towards the answer. Waiting for the
+// GPU cost three full stops per read (a third of the time of its cinematic moves on the Switch). So the first such read of a frame has
+// the whole depth buffer copied where nobody waits for it (gpu::probe), and the reads are answered from the newest copy that has come
+// in, a frame or two old. PS2_DEPTH_PROBE=0 waits as before; =check waits too, and prints how the answers compare.
+constexpr std::uint32_t kProbePixels = 64;
+constexpr std::uint32_t kProbeFrames = 8;
+struct SmallRead {  // the one under way on the emulation thread: the game takes it a quadword at a time
+    bool answered = false;
+    std::vector<std::uint8_t> data;
+};
+SmallRead g_small_read;
+
+bool small_depth(std::uint64_t buf, std::uint64_t reg) {
+#ifdef PS2_GPU
+    const std::uint32_t psm = static_cast<std::uint32_t>(buf >> 24) & 0x3Fu;
+    const std::uint32_t w = static_cast<std::uint32_t>(reg) & 0xFFFu, h = static_cast<std::uint32_t>(reg >> 32) & 0xFFFu;
+    return (psm == PSMZ32 || psm == PSMZ24) && w && h && w * h <= kProbePixels && gpu::probe_supported();
+#else
+    (void)buf, (void)reg;
+    return false;
+#endif
 }
 
 #ifdef PS2_GPU
@@ -296,6 +334,12 @@ void download_source(const State &s) {
     g_transfer_stale = false;
     if (!w || !h || x + w > 2048 || y + h > 2048 || end > kMemorySize) {
         gpu::download(g_memory);
+        return;
+    }
+    if (queue::active() && small_depth(s.bitbltbuf, s.trxreg)) {  // read at the download itself, if the game waits for it (exact_download)
+        g_transfer_stale = true;
+        g_stale_first = first;
+        g_stale_bytes = end - first;
         return;
     }
     const std::pair<std::uint32_t, std::uint32_t> range{first, end - first};
@@ -1760,6 +1804,33 @@ const std::vector<std::uint8_t> &trip_bytes(const TripTicket &ticket) {
 #endif
 }
 
+// The depth buffer a small read is made from: its first 512 lines, whole pages.
+bool probe_range(std::uint64_t buf, std::uint32_t &offset, std::uint32_t &bytes) {
+    const std::uint32_t sbp = static_cast<std::uint32_t>(buf) & 0x3FFFu, sbw = static_cast<std::uint32_t>(buf >> 16) & 0x3Fu;
+    offset = sbp * 256;
+    if (!sbw || offset >= kMemorySize) return false;
+    bytes = std::min(sbw * 8192u * 16u, kMemorySize - offset);
+    return true;
+}
+
+bool probe_answer(const DownloadKey &key, std::uint32_t now, std::vector<std::uint8_t> &out) {
+#ifdef PS2_GPU
+    const std::uint32_t sbp = static_cast<std::uint32_t>(key.buf) & 0x3FFFu, sbw = static_cast<std::uint32_t>(key.buf >> 16) & 0x3Fu;
+    const std::uint32_t x0 = static_cast<std::uint32_t>(key.pos) & 0x7FFu, y0 = static_cast<std::uint32_t>(key.pos >> 16) & 0x7FFu;
+    const std::uint32_t w = static_cast<std::uint32_t>(key.reg) & 0xFFFu, h = static_cast<std::uint32_t>(key.reg >> 32) & 0xFFFu;
+    const std::uint32_t size = bits_per_pixel(static_cast<std::uint32_t>(key.buf >> 24) & 0x3Fu) / 8;
+    std::uint32_t offset, range, at[kProbePixels], count = 0;
+    if (!probe_range(key.buf, offset, range)) return false;
+    for (std::uint32_t y = 0; y < h; ++y)
+        for (std::uint32_t x = 0; x < w; ++x) at[count++] = address_z32(sbp, sbw, (x0 + x) & 0x7FFu, (y0 + y) & 0x7FFu);
+    out.assign(static_cast<std::size_t>(count) * size, 0);
+    return gpu::probe_read(offset, now, kProbeFrames, at, count, size, out.data());
+#else
+    (void)key, (void)now, (void)out;
+    return false;
+#endif
+}
+
 void read_image(std::uint8_t *data, std::uint32_t qwords) {
     DownloadKey key = g_shadow;
     key.qwords = qwords;
@@ -1771,6 +1842,37 @@ void read_image(std::uint8_t *data, std::uint32_t qwords) {
     }
     const std::size_t bytes = static_cast<std::size_t>(qwords) * 16;
     const std::uint32_t kind = static_cast<std::uint32_t>(key.buf >> 24) & 0x3Fu;
+    const bool small = small_depth(key.buf, key.reg);
+    if (small) {
+        trip::touch(data, bytes);
+        SmallRead &r = g_small_read;
+        const std::uint32_t now = static_cast<std::uint32_t>(frames_run());
+        static const bool check = std::getenv("PS2_DEPTH_PROBE") && std::string_view(std::getenv("PS2_DEPTH_PROBE")) == "check";
+        if (key.offset == 0) {
+            r.answered = probe_answer(key, now, r.data);
+            // the copy is made where this read stands in the drawing order (before the game can wait for its pixels, which ends the transfer)
+            queue::post(queue::kDownloadAsync, 0, now, &key, sizeof key);
+        }
+        std::vector<std::uint8_t> &given = r.data;
+        if (!r.answered || check) {
+            const std::uint32_t seen = g_downloads.load();
+            const std::uintptr_t target = reinterpret_cast<std::uintptr_t>(data);
+            queue::post(queue::kDownload, qwords, 0, &target, sizeof target);
+            while (g_downloads.load() == seen) queue::wait(g_downloads, seen, queue::Wait::Download);
+        }
+        if (check) {
+            std::uint32_t real = 0, answer = 0;
+            std::memcpy(&real, data, 3);
+            if (r.answered && key.offset + 3 <= given.size()) std::memcpy(&answer, given.data() + key.offset, 3);
+            std::fprintf(stderr, "[probe] frame %u psm %02X at %u,%u +%u: real %06X %s %06X\n", now, kind, static_cast<unsigned>(key.pos & 0x7FFu),
+                         static_cast<unsigned>((key.pos >> 16) & 0x7FFu), key.offset, real, r.answered ? "given" : "waited", answer);
+        }
+        if (r.answered) {
+            std::memset(data, 0, bytes);
+            if (key.offset < given.size()) std::memcpy(data, given.data() + key.offset, std::min(bytes, given.size() - key.offset));
+        }
+        return;
+    }
     if ((kind == PSMZ32 || kind == PSMZ16 || kind == PSMZ16S) && trip::arm(key, data, qwords)) return;
     trip::touch(data, bytes);  // a download into memory a depth trip still holds: that one is made right first
     // A depth buffer is always read as it is now: a game that reads its depth and writes it back (Digital Devil Saga does it in
@@ -1781,7 +1883,12 @@ void read_image(std::uint8_t *data, std::uint32_t qwords) {
     if (!depth) {
         std::lock_guard lock(g_cache_mutex);
         const auto it = std::find_if(g_download_cache.begin(), g_download_cache.end(), [&](const CachedDownload &c) { return c.key == key; });
-        if (it != g_download_cache.end() && it->data.size() == bytes && frames_run() - it->frame <= kCacheFrames) {
+        if (it != g_download_cache.end()) {
+            const std::uint64_t now = frames_run();
+            it->streak = now != it->asked && now - it->asked <= kCacheFrames ? it->streak + 1 : 0;  // two in one frame: two contents
+            it->asked = now;
+        }
+        if (it != g_download_cache.end() && it->data.size() == bytes && frames_run() - it->frame <= kCacheFrames && it->streak >= cache_streak()) {
             std::memcpy(data, it->data.data(), bytes);
             it->used = ++g_cache_clock;
             it->frame = frames_run();
@@ -2159,6 +2266,7 @@ std::uint32_t present_depth() {
 }
 
 void post_present() {
+    if (ps2::intro::picture_held()) return;  // an entrance at half the pictures (part.cpp): the last drawn one stays on the screen
     part::Scope mark(part::kWaitWindow);
     // PS2_PRESENT_LOG=1: how the emulation thread's wait for the window thread splits between handing the picture over (a full ring
     // blocks here) and waiting for the screen to be that many pictures behind. Printed once a second, from the emulation thread.
@@ -2263,6 +2371,13 @@ Rendered render_pending(const std::function<void(const DisplayRegs &)> &on_prese
         case queue::kDownloadAsync: {
             DownloadKey key;
             std::memcpy(&key, payload, sizeof key);
+#ifdef PS2_GPU
+            if (small_depth(key.buf, key.reg)) {
+                std::uint32_t offset, range;
+                if (probe_range(key.buf, offset, range)) gpu::probe(offset, range, h.arg1);
+                break;
+            }
+#endif
             std::vector<std::uint8_t> fresh(static_cast<std::size_t>(h.arg0) * 16);
             render_read_image(fresh.data(), h.arg0);
             if (key.buf == g_state.bitbltbuf && key.pos == g_state.trxpos && key.reg == g_state.trxreg) remember(key, fresh.data(), fresh.size());

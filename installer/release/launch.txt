@@ -1,0 +1,43 @@
+# ps2run's command line, one argument to a line (host/main.cpp); paths are relative to this folder
+disc/SLES_520.36
+--disc
+disc
+--memcard
+HCTP.ps2
+# stretch the picture over the whole screen. Remove this line for the original shape with black sides
+--widescreen
+# clocks in MHz: 0 keeps the system's own. 460.8 is Nintendo's own top handheld speed for the graphics chip (from the start,
+# also when Horizon OC runs, which then still decides about the other two)
+PS2_CPU_MHZ=0
+PS2_GPU_MHZ=460.8
+PS2_MEM_MHZ=0
+# Nintendo's own loading boost for the CPU, only while loading (not in films: it slows the graphics chip down)
+PS2_LOAD_BOOST=1
+# hurry through the memory card check and the first loading screen, up to the first film
+PS2_FAST_START=1
+# speed counter in the top left corner (1 = on); 50 is full speed
+PS2_SHOW_FPS=0
+# lighter arena: only every second person in the 3D crowd. Remove this line for the full crowd.
+# other names, separated by commas: crowd flares flashes particles stageshadow titantron blur shadows
+PS2_SKIP_EFFECTS=halfcrowd
+# the wrestlers' entrances at 25 pictures a second, locked; the game and its sound stay at full speed. 0 = all 50
+PS2_INTRO_FPS=25
+# the fast deko3d drawing path
+PS2_GS_HW=1
+# show every line the game draws in matches and entrances (sharper). 0 = half of the lines, as before
+PS2_FULL_LINES=1
+# plain picture output
+PS2_LOOK=0
+PS2_NO_DEINTERLACE=1
+# three pictures in flight instead of two (one more frame of input lag)
+PS2_PRESENT_DEPTH=3
+# palettes only when needed; textures decoded once instead of at every pixel
+PS2_LAZY_CLUT=1
+PS2_HW_DECODE=1
+PS2_HW_DECODE_KEEP=1000000
+# keep four render targets on the GPU instead of copying them back and forth
+PS2_GS_HW_SLOTS=4
+PS2_GS_HW_ZFMT=auto
+PS2_GS_HW_KEEP24=1
+# do not load depth where nothing uses it
+PS2_GS_HW_LAZY_Z=1

@@ -2,12 +2,8 @@ name: ci
 
 # Builds the tools and the runtime on Linux and macOS and runs the tests that need no disc image and no GPU.
 # No warnings-as-errors: only a failed build or a failed test fails a run.
+# hctp-nx: only when started by hand (Actions tab); it checks ps22switch's Linux and macOS side, which this port does not use.
 on:
-  push:
-    branches: [main]
-    paths-ignore: ['**.md']
-  pull_request:
-    paths-ignore: ['**.md']
   workflow_dispatch:
 
 permissions:

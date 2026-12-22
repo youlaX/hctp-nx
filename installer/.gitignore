@@ -1,0 +1,6 @@
+# game data never belongs here
+__pycache__/
+*.log
+out/
+*.zip
+*.iso
