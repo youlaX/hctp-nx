@@ -34,8 +34,43 @@ std::string system_message(DWORD code) {
 
 }
 
+#ifdef PS2_NO_REPLACE
+namespace {
+// a rename that never takes the place of a file that is there: what the Switch's file system does, and what a PC test asks for
+void rename_new(const std::string &from, const std::string &to, std::error_code &error) {
+    std::error_code ignored;
+    if (std::filesystem::exists(path(to), ignored)) error = std::make_error_code(std::errc::file_exists);
+    else std::filesystem::rename(path(from), path(to), error);
+}
+}
+#endif
+
 bool move_replacing(const std::string &from, const std::string &to, std::string *why) {
-#ifdef _WIN32
+#if defined(PS2_NO_REPLACE)
+    // The old file steps aside to "<to>.ps2run-old" first and is deleted once the new one has its name. When a run ends in between,
+    // whoever loads the file finds the new one in "<to>.tmp" and the old one under that name (iop/sio2.cpp, finish_card_write).
+    std::error_code error, ignored;
+    const std::string old = to + kAside;
+    const bool there = std::filesystem::exists(path(to), ignored);
+    if (there) {
+        std::filesystem::remove(path(old), ignored);
+        rename_new(to, old, error);
+        if (error) {
+            if (why) *why = "the old file cannot step aside: " + error.message();
+            return false;
+        }
+        static const bool cut = !env("PS2_TEST_CUT_IN_RENAME").empty();
+        if (cut) std::_Exit(3);
+    }
+    rename_new(from, to, error);
+    if (error) {
+        if (there) rename_new(old, to, ignored);  // the old file gets its name back
+        if (why) *why = error.message();
+        return false;
+    }
+    if (there) std::filesystem::remove(path(old), ignored);
+    return true;
+#elif defined(_WIN32)
     // MOVEFILE_WRITE_THROUGH: the call returns once the move is on the disk, not just in the system's cache
     if (MoveFileExW(path(from).c_str(), path(to).c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
     if (why) *why = system_message(GetLastError());
@@ -47,7 +82,7 @@ bool move_replacing(const std::string &from, const std::string &to, std::string 
         if (why) *why = error.message();
         return false;
     }
-#if !defined(__EMSCRIPTEN__) && !defined(__SWITCH__)
+#if !defined(__EMSCRIPTEN__)
     // the new name is part of the folder, so the folder is synced too (a file's own fsync does not cover its name)
     std::filesystem::path folder = path(to).parent_path();
     if (folder.empty()) folder = ".";

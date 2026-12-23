@@ -68,6 +68,13 @@ inline bool set_env(const char *name, const std::string &value) {
 // Returns false (and why, if asked) when the move did not happen. Defined in runtime/src/os.cpp.
 bool move_replacing(const std::string &from, const std::string &to, std::string *why = nullptr);
 
+// The Switch's file system refuses a rename onto a file that is there (PS2_NO_REPLACE; a PC test can ask for it too): move_replacing
+// then moves the old file aside, to its name plus this, for the moment in between.
+#if defined(__SWITCH__) && !defined(PS2_NO_REPLACE)
+#define PS2_NO_REPLACE 1
+#endif
+inline constexpr const char *kAside = ".ps2run-old";
+
 // Holds a lock file for as long as this object lives (in practice: the whole run), so that two runs of the program never use the
 // same memory card at the same time; each would write its own card over the other's saves. On Windows the file is opened with no
 // sharing and is deleted when it is closed, which the system also does when the program crashes or is killed; elsewhere it is an
@@ -119,7 +126,12 @@ inline bool replace_file(const std::string &target, const void *data, std::size_
     // On Windows a virus scanner often opens a file that was just written for a moment, and the rename then fails with "the file
     // is used by another process" (seen with a 45 MB save state); it is tried again for up to a second.
     std::string failed;
-    for (int attempt = 0; attempt < 20; ++attempt) {
+#ifdef PS2_NO_REPLACE
+    constexpr int kAttempts = 2;  // no virus scanner there, and every wait stops the game
+#else
+    constexpr int kAttempts = 20;
+#endif
+    for (int attempt = 0; attempt < kAttempts; ++attempt) {
         if (attempt) std::this_thread::sleep_for(std::chrono::milliseconds(50));
         if (move_replacing(temp, target, &failed)) return true;
     }

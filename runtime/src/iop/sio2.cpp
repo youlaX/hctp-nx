@@ -76,6 +76,7 @@ struct Card {
     // while that goes on, so a card command and a file write exclude each other.
     std::mutex lock;
     std::atomic<bool> dirty{false};
+    std::atomic<std::uint32_t> wait{50};  // how many of those frames: more after a write that failed, or the game would stop at every try
     std::atomic<std::uint32_t> quiet{0};  // frames since the last change; the file is written after 50
     std::uint64_t reads = 0, writes = 0, erases = 0, reported = 0;  // pages read, pages written, blocks erased (one line at the end of the run)
 };
@@ -497,6 +498,37 @@ bool restore_backup(const std::string &named, bool empty, std::vector<std::uint8
 #endif
 }
 
+// Only where a rename cannot replace a file (the Switch): a run can end between the steps of os::move_replacing. A whole card in
+// "<name>.tmp" is then newer than the card file (a finished write leaves no .tmp behind), so it takes its place, after a copy of the
+// card file went to the backups (or, when that one is damaged, beside it); the card file itself may still be called "<name>.ps2run-old".
+void finish_card_write(const std::string &named) {
+#ifdef PS2_NO_REPLACE
+    std::vector<std::uint8_t> left, card;
+    std::string why;
+    const std::string temp = named + ".tmp", old = named + os::kAside;
+    CardFile have = read_card_file(named, card, why);
+    if (have == CardFile::missing && read_card_file(old, left, why) == CardFile::good && os::move_replacing(old, named, &why)) {
+        std::fprintf(stderr, "[mc] the card file was still called %s: it has its name back\n", old.c_str());
+        have = CardFile::good;
+    }
+    if (read_card_file(temp, left, why) == CardFile::good && have != CardFile::unusable) {
+        if (have == CardFile::good) {
+            Card before;
+            before.file = named;
+            back_up(before, true);
+        }
+        if (have == CardFile::damaged && !os::move_replacing(named, beside(named, ("damaged-" + now_text()).c_str()), &why)) return;
+        if (os::move_replacing(temp, named, &why)) std::fprintf(stderr, "[mc] the last save was still in %s: it is the card file now\n", temp.c_str());
+        else std::fprintf(stderr, "[mc] warning: the last save is still in %s and cannot be moved (%s)\n", temp.c_str(), why.c_str());
+        have = read_card_file(named, card, why);
+    }
+    std::error_code ignored;
+    if (have == CardFile::good) std::filesystem::remove(os::path(old), ignored);  // the card before this one: no longer needed
+#else
+    (void)named;
+#endif
+}
+
 // A card file that is there but cannot be used is never taken as a blank card: the game would offer to format it, and the
 // formatted card would then be written over the file and the saves in it would be gone. When the file is damaged (the wrong size,
 // pages that do not fit their ECC, or 0 bytes while backups exist) and a good backup exists, the backup takes its place and the
@@ -522,6 +554,7 @@ void load_card() {
         }
         std::fprintf(stderr, "[mc] note: cannot make the lock file %s.lock (%s); the card is used without it.\n", named.c_str(), why.c_str());
     }
+    finish_card_write(named);
     std::vector<std::uint8_t> data;
     c.file = named;
     CardFile got = read_card_file(named, data, why);
@@ -796,9 +829,11 @@ void write_card(bool hurry) {
         static bool complained = false;
         if (!complained) std::fprintf(stderr, "[mc] cannot write %s (the card stays in memory and is tried again)\n", c.file.c_str());
         complained = true;
+        c.wait = 600;
         c.dirty = true;
         return;
     }
+    c.wait = 50;
     std::fprintf(stderr, "[mc] card file written: %s\n", c.file.c_str());
     if (g_options.on_memcard_saved) g_options.on_memcard_saved();
 }
@@ -809,7 +844,7 @@ void write_card(bool hurry) {
 void flush_cards() {
     Card &c = g_card;
     test_hook(c);
-    if (!c.dirty || c.quiet.fetch_add(1) + 1 < 50) return;
+    if (!c.dirty || c.quiet.fetch_add(1) + 1 < c.wait) return;
     write_card(false);
 }
 
