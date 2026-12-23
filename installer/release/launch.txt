@@ -26,6 +26,8 @@ PS2_INTRO_FPS=25
 PS2_GS_HW=1
 # show every line the game draws in matches and entrances (sharper). 0 = half of the lines, as before
 PS2_FULL_LINES=1
+# menus stand still: their lines at the height a television showed them. 0 = as before (the text trembles)
+PS2_FIELDS=1
 # plain picture output
 PS2_LOOK=0
 PS2_NO_DEINTERLACE=1

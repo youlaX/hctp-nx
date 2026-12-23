@@ -298,7 +298,7 @@ if(PS2_VULKAN AND NOT EMSCRIPTEN)
     string(REPLACE "\r" "" _gs_text "${_gs_text}")
     string(SHA256 _gs_sha "${_gs_text}")
     file(STRINGS "${CMAKE_SOURCE_DIR}/runtime/src/gs/gpu/vk/spirv_table.cpp" _gs_line REGEX "^// gs.wgsl sha256 ")
-    if(NOT _gs_line STREQUAL "// gs.wgsl sha256 ${_gs_sha}")
+    if(NOT _gs_line STREQUAL "// gs.wgsl sha256 ${_gs_sha}" AND NOT PS2_DEKO3D_RENDER)  # deko3d draws with dksh_table.cpp, not with this table
         message(FATAL_ERROR "runtime/src/gs/gpu/vk/spirv_table.cpp was not made from this gs.wgsl: run python scripts/wgsl_spirv.py (needs naga-cli)")
     endif()
     file(READ "${CMAKE_SOURCE_DIR}/runtime/src/gs/gpu/hw.wgsl" _hw_text)

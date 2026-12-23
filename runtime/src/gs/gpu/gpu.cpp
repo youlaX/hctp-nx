@@ -79,8 +79,8 @@ WGPURenderPipeline hw_render_pipeline(const char *vs, const char *fs, bool write
 
 namespace {
 
-enum Pipeline { kUpload, kCopyRead, kCopyWrite, kLoadClut, kDisplay, kRaster, kResolve, kSnapshot, kDecode, kZMerge, kPipelines };
-const char *const kEntryPoints[kPipelines] = {"upload", "copy_read", "copy_write", "load_clut", "display", "raster", "resolve", "snapshot", "decode", "zmerge"};
+enum Pipeline { kUpload, kCopyRead, kCopyWrite, kLoadClut, kDisplay, kRaster, kResolve, kSnapshot, kDecode, kZMerge, kDisplayLines, kPipelines };
+const char *const kEntryPoints[kPipelines] = {"upload", "copy_read", "copy_write", "load_clut", "display", "raster", "resolve", "snapshot", "decode", "zmerge", "display_lines"};
 
 constexpr std::uint32_t kParamStride = 256;
 constexpr std::uint32_t kClutSlots = 16384;
@@ -7093,6 +7093,47 @@ void whole_take(const std::uint32_t *setup, int width, int rows);
 // television's fields (one sprite, two texel rows to a line); showing that means showing half of the detail, every line twice. The step
 // that would copy the squashed picture for the screen copies the drawn one instead, at the moment of the squash (the game draws the next
 // frame over it right after). The same number of pixels is copied, so it costs the card nothing. PS2_FULL_LINES=0 shows the squashed one.
+// PS2_FIELDS (on; 0 = off): a game that draws every picture with half of the lines (224), each second one half a line further down, for a television
+// that shows them on its even and its odd lines in turn. Showing them all at the same height makes the whole picture tremble. The display
+// step then puts the lines where the television would (gs.wgsl, prm 19 and 20) and fills the lines between them: from the picture before
+// where nothing moved, else from the lines around. Which lines a picture belongs on is read from how it was drawn (XYOFFSET, half a line).
+struct FieldOf {
+    std::uint32_t fbp = ~0u;
+    bool half = false, shown = false;
+};
+FieldOf g_field_of[4];
+std::uint32_t g_field_of_next = 0, g_field_seen = ~0u;  // the last frame buffer and half line noted: the same again needs nothing
+std::uint32_t g_lines_fbp = ~0u, g_lines_parity = 0, g_lines_width = 0, g_lines_height = 0;  // the last picture made this way
+// How often that same picture was shown again. A game that stops drawing (it loads) shows one picture over and over: the lines between, taken
+// from the last moving picture, would stay on the screen as specks. The second time they are made from the lines around, once.
+std::uint32_t g_lines_again = 0;
+constexpr std::uint32_t kLinesSettle = 2;
+
+bool lines_unsettled() { return g_lines_fbp != ~0u && g_lines_again < kLinesSettle; }
+
+bool fields_on() {
+    static const bool on = os::env("PS2_FIELDS") != "0";
+    return on;
+}
+
+void note_field(std::uint32_t fbp, int ofy) {
+    const bool half = (ofy & 15) == 8;
+    const std::uint32_t key = fbp * 2u + (half ? 1u : 0u);
+    if (key == g_field_seen) return;
+    g_field_seen = key;
+    if (!fields_on()) return;
+    FieldOf *f = nullptr;
+    for (FieldOf &e : g_field_of)
+        if (e.fbp == fbp) f = &e;
+    if (!f) {
+        if (!half) return;  // unknown is "no half line"
+        f = &g_field_of[g_field_of_next++ & 3u];
+        *f = {fbp, false, false};
+    }
+    if (f->shown) f->half = f->shown = false;  // a new picture there
+    f->half = f->half || half;
+}
+
 struct WholePicture {
     std::uint32_t watch = ~0u;  // the frame buffer the squashed picture went to (~0: nothing kept); any other shape or upload there drops it
     std::uint32_t fbw = 0, psm = 0, width = 0, rows = 0, at = 0;
@@ -7168,6 +7209,7 @@ void draw(const State &st, const Vertex *v, int count) {
     const std::uint32_t flags = cache.flags;
     const bool fst = flags & 16u, iip = flags & 1u;
     const int ofx = static_cast<int>(c.xyoffset & 0xFFFFu), ofy = static_cast<int>((c.xyoffset >> 32) & 0xFFFFu);
+    note_field(setup[1], ofy);
     const int scax0 = static_cast<int>(setup[10] & 0xFFFFu), scax1 = static_cast<int>(setup[10] >> 16);
     const int scay0 = static_cast<int>(setup[11] & 0xFFFFu), scay1 = static_cast<int>(setup[11] >> 16);
     const auto sx = [&](const Vertex &p) { return (static_cast<float>(p.x) - static_cast<float>(ofx)) / 16.0f; };
@@ -7481,6 +7523,7 @@ void draw_tris(const State &st, const Vertex *tris, int tri_count, const std::ui
     const bool zte = flags & 512u;
     const bool zwrite = zte && !(flags & 32u);
     const int ofx = static_cast<int>(c.xyoffset & 0xFFFFu), ofy = static_cast<int>((c.xyoffset >> 32) & 0xFFFFu);
+    note_field(setup[1], ofy);
     const float samples = static_cast<float>(g_scale);
     const Range &tex = cache.tex;
 
@@ -8576,7 +8619,7 @@ struct FakeStatus {
 // The parameters of the display kernel (gs.wgsl): the picture of the main read circuit, where to put it in the scratch buffer, and the
 // rectangle of the second read circuit that goes over it (all zero when there is none).
 // The display kernel's work: the picture comes from a card target when one holds it current, else from memory (after what the card holds newer there is written back).
-void push_display(const DisplaySource &src, std::uint32_t scratch_at, std::uint32_t param) {
+void push_display(const DisplaySource &src, std::uint32_t scratch_at, std::uint32_t param, Pipeline how = kDisplay) {
     if (g_live) {
         const DisplayOverlay &o = src.overlay;
         hw::live_position(static_cast<std::uint32_t>(g_commands.size()));
@@ -8592,13 +8635,32 @@ void push_display(const DisplaySource &src, std::uint32_t scratch_at, std::uint3
             hw::live_reader(q.lo, q.hi);
         }
     }
-    g_commands.push_back({kDisplay, (src.width * g_scale + 7) / 8, (src.height * g_scale + 7) / 8, param});
+    g_commands.push_back({how, (src.width * g_scale + 7) / 8, (src.height * g_scale + 7) / 8, param});
 }
 
-std::uint32_t display_params(const DisplaySource &src, std::uint32_t scratch_at) {
+// `lines` (PS2_FIELDS): 1 or 2 = this picture's lines go to the even or the odd ones, `before` = where the picture before lies (~0: none).
+std::uint32_t display_params(const DisplaySource &src, std::uint32_t scratch_at, std::uint32_t lines = 0, std::uint32_t before = ~0u) {
     const DisplayOverlay &o = src.overlay;
     return push_params({src.fbp, src.fbw, src.psm, src.dbx, src.dby, src.width, src.height, src.halved ? 1u : 0u, scratch_at,
-                        o.active ? 1u : 0u, o.fbp, o.fbw, o.psm, o.dbx, o.dby, static_cast<std::uint32_t>(o.x), static_cast<std::uint32_t>(o.y), o.width, o.height});
+                        o.active ? 1u : 0u, o.fbp, o.fbw, o.psm, o.dbx, o.dby, static_cast<std::uint32_t>(o.x), static_cast<std::uint32_t>(o.y), o.width, o.height, lines, before});
+}
+
+// The display step for a picture of half the lines (PS2_FIELDS); false when it is not one.
+bool push_lines(const DisplaySource &src, std::uint32_t current, std::uint32_t previous) {
+    if (!fields_on() || !src.halved || src.overlay.active || g_scale != 1 || g_live || src.height < 64 || src.psm > PSMCT24 || src.width * src.height > g_field_words) {
+        g_lines_fbp = ~0u;
+        return false;
+    }
+    std::uint32_t parity = 0;
+    for (FieldOf &e : g_field_of)
+        if (e.fbp == src.fbp) parity = e.half ? 1u : 0u, e.shown = true;
+    g_field_seen = ~0u;
+    // of use: a picture on the other lines, or the same one shown again
+    const bool before = g_lines_fbp != ~0u && g_lines_width == src.width && g_lines_height == src.height && (g_lines_parity != parity || g_lines_fbp == src.fbp);
+    g_lines_again = before && g_lines_parity == parity ? g_lines_again + 1u : 0u;
+    push_display(src, current, display_params(src, current, parity + 1u, before && g_lines_again != kLinesSettle ? previous : ~0u), kDisplayLines);
+    g_lines_fbp = src.fbp, g_lines_parity = parity, g_lines_width = src.width, g_lines_height = src.height;
+    return true;
 }
 
 // The squash is about to be drawn: copy the picture it reads, all of its lines, to the place the next present() reads from.
@@ -8688,6 +8750,7 @@ void set_scale(std::uint32_t new_scale) {
     compile_pipelines();
 
     g_have_previous = false;
+    g_lines_fbp = ~0u;
     write_state(base_vram, 1, {});
     if (g_last_src.width > 0 && g_last_src.height > 0 && g_blit_params) {
         const std::uint32_t current = field_base(g_field), previous = field_base(g_field + 1);
@@ -8728,7 +8791,7 @@ constexpr bool kSkipSamePictures = true;  // on: charger runs in Best performanc
 std::uint64_t picture_work() {  // everything given to the chip that is not the display step itself
     std::uint64_t total = g_commands.size();
     for (int k = 0; k < kPipelines; ++k)
-        if (k != kDisplay) total += g_dispatches[k];
+        if (k != kDisplay && k != kDisplayLines) total += g_dispatches[k];
     return total;
 }
 
@@ -8784,7 +8847,7 @@ bool present(const DisplaySource &src) {
         std::uint32_t key[29];
         picture_key(src, key);
         const std::uint64_t work = picture_work();
-        const bool same = g_same.valid && g_same.work == work && g_same.skipped_in_row < kMaxSkipped && std::memcmp(key, g_same.key, sizeof key) == 0;
+        const bool same = g_same.valid && !lines_unsettled() && g_same.work == work && g_same.skipped_in_row < kMaxSkipped && std::memcmp(key, g_same.key, sizeof key) == 0;
         if (check_same) {
             std::vector<std::uint32_t> pixels;
             std::uint32_t w = 0, h = 0;
@@ -8817,12 +8880,14 @@ bool present(const DisplaySource &src) {
     const std::uint32_t previous = field_base(g_field + 1);
     static const bool weave_off = std::getenv("PS2_NO_DEINTERLACE") != nullptr;
     const bool whole = whole_match(src, current);  // every line of the picture is there already: nothing to copy, no fields to blend
-    const bool blend = !whole && src.halved && g_have_previous && g_last_width == src.width && g_last_height == src.height && !weave_off;
+    const bool lines = !whole && push_lines(src, current, previous);
+    const bool blend = !whole && !lines && src.halved && g_have_previous && g_last_width == src.width && g_last_height == src.height && !weave_off;
     if (whole) {
         ++g_whole.shown;
+        g_lines_fbp = ~0u;
     } else {
         if (g_whole.at == current) whole_drop();
-        push_display(src, current, display_params(src, current));
+        if (!lines) push_display(src, current, display_params(src, current));
     }
     const float sw = static_cast<float>(g_surface_width), sh = static_cast<float>(g_surface_height);
     const float aspect = g_options.widescreen ? 16.0f / 9.0f : 4.0f / 3.0f;
@@ -9163,7 +9228,8 @@ bool display(const DisplaySource &src, std::vector<std::uint32_t> &rgba, std::ui
     std::uint32_t at = 0;
     const bool whole = whole_match(src, at);
     static const bool check = os::env("PS2_FULL_LINES") == "check";
-    if (!whole || check) push_display(src, 0, display_params(src, 0));
+    if (!whole && push_lines(src, field_base(g_field), field_base(g_field + 1))) at = field_base(g_field++);
+    else if (!whole || check) push_display(src, 0, display_params(src, 0));
     submit();
     if (whole && check) whole_check(src, at);
     width = src.width * g_scale;

@@ -1,6 +1,6 @@
 #!/bin/bash
 # update.sh (from the ps22switch folder, in devkitPro's shell): after a change, compiles the changed game units and engine files with clang,
-# puts them in the place of GCC's objects and builds the .nro. The author and the icon: SWITCH_AUTHOR, SWITCH_ICON (256 x 256 JPEG).
+# puts them in the place of GCC's objects and builds the .nro. The author, the icon and the version: SWITCH_AUTHOR, SWITCH_ICON (256 x 256 JPEG), SWITCH_VERSION.
 W=$(cygpath -m "$PWD"); export W; B=build/switch-deko/CMakeFiles; export TMP="$PWD/build/tmp" TEMP="$PWD/build/tmp" TMPDIR="$PWD/build/tmp"
 bash build/clang_all.sh || exit 1
 for o in build/clang-rt/*.o; do
@@ -19,4 +19,4 @@ for o in build/clang-rt/*.o; do n=$(basename $o .o); t=$B/ps2runtime.dir/runtime
 [ $bad = 0 ] && echo "clang objects in place: $(ls build/clang-units/*.o | wc -l) game, $(ls build/clang-rt/*.o | wc -l) engine" || exit 1
 [ build/switch-deko/ps2run.elf -nt runtime/src/part.cpp ] || exit 1
 D=/opt/devkitpro; N=build/switch-deko/ps2run
-$D/tools/bin/nacptool.exe --create "SmackDown HCTP" "${SWITCH_AUTHOR:-ps22switch}" 2.0.0 $N.nacp && $D/tools/bin/elf2nro.exe $N.elf $N.nro --icon="${SWITCH_ICON:-$D/libnx/default_icon.jpg}" --nacp=$N.nacp && ls -la $N.nro
+$D/tools/bin/nacptool.exe --create "SmackDown HCTP" "${SWITCH_AUTHOR:-ps22switch}" "${SWITCH_VERSION:-2.0.0}" $N.nacp && $D/tools/bin/elf2nro.exe $N.elf $N.nro --icon="${SWITCH_ICON:-$D/libnx/default_icon.jpg}" --nacp=$N.nacp && ls -la $N.nro

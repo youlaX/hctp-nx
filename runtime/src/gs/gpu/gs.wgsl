@@ -520,6 +520,123 @@ fn load_clut(@builtin(local_invocation_index) k: u32, @builtin(workgroup_id) wid
     }
 }
 
+fn mean(a: u32, b: u32) -> u32 {
+    return (a & b) + (((a ^ b) & 0xFEFEFEu) >> 1u);
+}
+
+fn brightness(c: u32) -> u32 {
+    return ((c & 0xFFu) + ((c >> 8u) & 0xFFu) * 2u + ((c >> 16u) & 0xFFu)) >> 2u;
+}
+
+// PS2_FIELDS (gpu.cpp, push_lines): a picture of which this field holds every second line (prm 19: 1 = the even ones, 2 = the odd ones), prm 20 = where
+// the picture before lies. The top byte of what is stored keeps a mark of the line there: two pictures later the same lines are drawn again, and
+// comparing them tells whether something moved. Where nothing did, the line between is the other field's own (the picture before).
+
+// The bits of a 32-bit pixel's place (word32) that its column and its row give
+fn column32(x: u32) -> u32 {
+    return ((x >> 6u) * 2048u) | (x & 1u) | ((x & 6u) << 1u) | ((x & 8u) << 3u) | ((x & 16u) << 4u) | ((x & 32u) << 5u);
+}
+
+fn row32(y: u32) -> u32 {
+    return prm(0u) * 64u + (y >> 5u) * max(prm(1u), 1u) * 2048u + (((y & 1u) << 1u) | ((y & 6u) << 3u) | ((y & 8u) << 4u) | ((y & 16u) << 5u));
+}
+
+fn line32(row: u32, x: i32, last: i32) -> u32 {
+    return atomicLoad(&vram[(row + column32(prm(3u) + u32(clamp(x, 0, last)))) & 0xFFFFFu]);
+}
+
+fn light32(row: u32, x: i32, last: i32) -> f32 {
+    return dot(unpack4x8unorm(line32(row, x, last)).xyz, vec3<f32>(63.75, 127.5, 63.75));
+}
+
+fn apart(a: vec3<f32>, b: vec3<f32>) -> f32 {
+    return dot(abs(a - b), vec3<f32>(1.0));
+}
+
+// What display_lines remembers of a pixel to see whether it changed: the brightness in every second column, red against blue in the others,
+// since a dark red that becomes an equally dark blue has the same brightness. Two neighbours together tell.
+fn mark32(c: u32, x: u32) -> i32 {
+    return i32(select((255u + (c & 0xFFu) - ((c >> 16u) & 0xFFu)) >> 1u, brightness(c), (x & 1u) == 0u));
+}
+
+// One pixel of it, for 32-bit pictures. Where something moves, the pixel between two lines is made along the edge that
+// passes there: of five slants, up to two pixels to either side, the one on which three neighbours above and below are most alike, straight
+// down when none is better. The plain middle gives an oblique edge steps two lines high.
+@compute @workgroup_size(8, 8)
+fn display_lines(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = prm(5u);
+    let h = prm(6u);
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+    let to = prm(8u) + gid.y * w + gid.x;
+    let odd = prm(19u) - 1u;
+    let x = i32(gid.x);
+    let last = i32(w) - 1;
+    let half = gid.y >> 1u;
+    if ((gid.y & 1u) == odd) {
+        let c = line32(row32(prm(4u) + half), x, last) & 0xFFFFFFu;
+        scratch[to] = c | (u32(mark32(c, gid.x)) << 24u);
+        return;
+    }
+    let first = u32(max(i32(half) - i32(odd), 0));
+    let second = min(half + 1u - odd, h / 2u - 1u);
+    let above = row32(prm(4u) + first);
+    let below = row32(prm(4u) + second);
+    let before = prm(20u);
+    var kept = 0u;
+    var moved = 255.0;
+    let up = line32(above, x, last);
+    let down = line32(below, x, last);
+    if (before != 0xFFFFFFFFu) {
+        kept = scratch[before + gid.y * w + gid.x];
+        let beside = min(gid.x ^ 1u, w - 1u);
+        let up_was = before + (first * 2u + odd) * w;
+        let down_was = before + (second * 2u + odd) * w;
+        let here = max(abs(mark32(up, gid.x) - i32(scratch[up_was + gid.x] >> 24u)), abs(mark32(down, gid.x) - i32(scratch[down_was + gid.x] >> 24u)));
+        let there = max(abs(mark32(line32(above, i32(beside), last), beside) - i32(scratch[up_was + beside] >> 24u)),
+                        abs(mark32(line32(below, i32(beside), last), beside) - i32(scratch[down_was + beside] >> 24u)));
+        moved = f32(max(here, there));
+        if (moved <= 3.0) {  // so little is a slow change of light (the pulsing power bar), a picture late and not to be seen
+            scratch[to] = kept;
+            return;
+        }
+    }
+    let a3 = dot(unpack4x8unorm(up).xyz, vec3<f32>(63.75, 127.5, 63.75));
+    let b3 = dot(unpack4x8unorm(down).xyz, vec3<f32>(63.75, 127.5, 63.75));
+    let a1 = light32(above, x - 2, last);
+    let a2 = light32(above, x - 1, last);
+    let a4 = light32(above, x + 1, last);
+    let a5 = light32(above, x + 2, last);
+    let b1 = light32(below, x - 2, last);
+    let b2 = light32(below, x - 1, last);
+    let b4 = light32(below, x + 1, last);
+    let b5 = light32(below, x + 2, last);
+    let straight = apart(vec3<f32>(a2, a3, a4), vec3<f32>(b2, b3, b4)) - 1.0;
+    let left = apart(vec3<f32>(a1, a2, a3), vec3<f32>(b3, b4, b5));
+    let right = apart(vec3<f32>(a3, a4, a5), vec3<f32>(b1, b2, b3));
+    var slant = 0;
+    if (min(left, right) < straight) {
+        slant = select(1, -1, left <= right);
+        let far = slant * 3;
+        let a = light32(above, x + far, last);
+        let b = light32(below, x - far, last);
+        let farther = select(apart(vec3<f32>(a4, a5, a), vec3<f32>(b, b1, b2)), apart(vec3<f32>(a, a1, a2), vec3<f32>(b4, b5, b)), slant < 0);
+        if (farther < min(left, right)) {
+            slant = slant * 2;
+        }
+    }
+    let m = mean(line32(above, x + slant, last), line32(below, x - slant, last)) & 0xFFFFFFu;
+    // the mark stays that of the line's own pixel, which the picture before had: with one of the pixel made here nothing would settle again
+    if (before == 0xFFFFFFFFu) {
+        scratch[to] = m | (u32(mark32(m, gid.x)) << 24u);
+    } else if (moved >= 9.0) {
+        scratch[to] = m | (kept & 0xFF000000u);
+    } else {
+        scratch[to] = (pack4x8unorm(mix(unpack4x8unorm(kept), unpack4x8unorm(m), (moved - 3.0) / 6.0)) & 0xFFFFFFu) | (kept & 0xFF000000u);
+    }
+}
+
 @compute @workgroup_size(8, 8)
 fn display(@builtin(global_invocation_id) gid: vec3<u32>) {
     let w = prm(5u) * SCALE;

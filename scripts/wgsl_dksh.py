@@ -48,7 +48,7 @@ WANTED = {
     # the hardware path still uses these for video memory: uploads, the two halves of a local copy, CLUT loads, texture decoding, the
     # display (which is where the picture on the screen comes from), the snapshot and the resolve. `raster` is not needed: hw.wgsl draws
     # the triangles on this path.
-    "gs.wgsl": ("upload", "copy_read", "copy_write", "load_clut", "display", "decode", "snapshot", "resolve"),
+    "gs.wgsl": ("upload", "copy_read", "copy_write", "load_clut", "display", "display_lines", "decode", "snapshot", "resolve"),
     "blit.wgsl": ("vs", "fs", "fs_fast"),
     "stage_draw.wgsl": ("triangle_vs", "triangle_fs"),
 }
