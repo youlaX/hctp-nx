@@ -14,6 +14,7 @@ namespace quickmenu {
 
 enum class Command {
     none, resume, save, load, look, scale, sharp_2d, fullscreen, keys, quit,
+    fps,           // the speed counter on and off (the console's menu)
     change_keys,   // the main menu's entry that opens the keys page (the menu switches page by itself)
     key_edit,      // keys page: the highlighted line waits for a key (capturing() is true from now on)
     key_defaults   // keys page: put back the default keys (asked once, like Quit)
@@ -28,6 +29,7 @@ struct Values {
     int sharp_now = 1, sharp_next = 1;  // the 2D art filter (0 soft, 1 sharp, 2 sharpest): this run's, and keys.ini's for the next start
     bool sharp_locked = false;  // PS2_SHARP_2D is set
     bool fullscreen = false;
+    bool fps = false;       // the speed counter is shown
     // the keys page: one row per button (label and its keys, in the order of keys.ini) and a message line (what the last change did)
     struct KeyRow {
         std::string label, keys;

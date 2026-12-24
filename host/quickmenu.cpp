@@ -107,11 +107,21 @@ constexpr const char *kFont[95] = {
     "..... ..... .#... #.#.# ...#. ..... ..... .....",  // ~
 };
 
+#ifdef __SWITCH__
+// The console: only what works there. No resolution (the drawing programs exist for the game's own size only), no window and no keyboard;
+// the look is set in launch.txt (PS2_LOOK).
+constexpr int kEntries = 5;
+constexpr Command kCommands[kEntries] = {Command::resume, Command::save, Command::load, Command::fps, Command::quit};
+constexpr const char *kKeys[kEntries] = {"", "", "", "", ""};
+constexpr const char *kMenuHint = "A: OK     B: back to the game", *kQuitQuestion = "Really quit?  Press A again";
+#else
 constexpr int kEntries = 10;
 constexpr Command kCommands[kEntries] = {Command::resume,   Command::save,       Command::load, Command::look,        Command::scale,
                                          Command::sharp_2d, Command::fullscreen, Command::keys, Command::change_keys, Command::quit};
 // the program's key for the same thing, shown dim at the right end of the entry
 constexpr const char *kKeys[kEntries] = {"F1", "F5", "F8", "F2", "", "", "F11", "", "", ""};
+constexpr const char *kMenuHint = "Enter / Cross: OK     F1 / Esc / Circle: back", *kQuitQuestion = "Really quit?  Enter / Cross again";
+#endif
 constexpr int kVisibleRows = 11;  // lines of the keys page shown at once; the page scrolls
 constexpr int kKeysPageChars = 58;
 
@@ -159,7 +169,8 @@ std::string entry_text(int i, const Values &v, bool quit_armed) {
     case Command::fullscreen: return std::string("Full screen: ") + (v.fullscreen ? "on" : "off");
     case Command::keys: return "Show keys";
     case Command::change_keys: return "Change keys";
-    case Command::quit: return quit_armed ? "Really quit?  Enter / Cross again" : "Quit the game";
+    case Command::quit: return quit_armed ? kQuitQuestion : "Quit the game";
+    case Command::fps: return std::string("Speed counter: ") + (v.fps ? "on" : "off");
     default: return "";
     }
 }
@@ -240,7 +251,7 @@ Command Menu::choose() {
 Command Menu::side() const {
     if (page_ == Page::keys) return Command::none;
     const Command c = kCommands[selected_];
-    return c == Command::look || c == Command::scale || c == Command::sharp_2d || c == Command::fullscreen ? c : Command::none;
+    return c == Command::look || c == Command::scale || c == Command::sharp_2d || c == Command::fullscreen || c == Command::fps ? c : Command::none;
 }
 
 bool Menu::select_at(int x, int y) {
@@ -331,7 +342,7 @@ void Menu::draw(int window_width, int window_height, const Values &values, Pictu
         draw_keys(window_width, window_height, values, out);
         return;
     }
-    static const std::string kTitleText = "Quick menu - the game waits", kHint = "Enter / Cross: OK     F1 / Esc / Circle: back";
+    static const std::string kTitleText = "Quick menu - the game waits", kHint = kMenuHint;
     std::string lines[kEntries];
     std::size_t chars = std::max(kTitleText.size(), kHint.size());
     for (int i = 0; i < kEntries; ++i) {

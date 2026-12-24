@@ -33,7 +33,11 @@ std::mutex g_notice_lock;
 QuickNotice g_notice;
 bool g_notice_fresh = false;
 
-void notice(int kind, const std::string &text) {
+void notice(int kind, std::string text) {
+#ifdef __SWITCH__  // no keyboard there: the menu does these things
+    for (const char *key : {" (F5)", " (F8)", " (F9)", " Press F5 to make one."})
+        if (const std::size_t at = text.find(key); at != std::string::npos) text.erase(at, std::strlen(key));
+#endif
     {
         std::lock_guard<std::mutex> hold(g_notice_lock);
         g_notice = {text, kind};

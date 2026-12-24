@@ -173,6 +173,7 @@ int g_sharp_now = 1, g_sharp_next = 1;
 bool g_sharp_locked = false;
 // A short note drawn over the picture for a moment after the menu is closed ("Saved", "Loaded"): the menu asked for a quick save or load
 bool g_note_wanted = false;  // a save or load was asked by the menu: the next message about it is shown over the picture
+bool g_fps_on = false;    // the speed counter: PS2_SHOW_FPS=1, and the console's menu
 int g_fps_shown = -1;     // PS2_SHOW_FPS=1: the number in the corner, -1 when there is none
 std::string g_note_text;  // not empty while the note is up
 Uint32 g_note_until = 0;
@@ -963,6 +964,7 @@ void menu_paint(bool show_again = true) {
         v.scale_now = g_scale_now;
         v.scale_next = g_scale_next;
         v.scale_locked = false;
+        v.fps = g_fps_on;
         v.sharp_now = g_sharp_now;
         v.sharp_next = g_sharp_next;
         v.sharp_locked = g_sharp_locked;
@@ -1164,6 +1166,10 @@ void menu_command(quickmenu::Command c, int step) {
         std::fprintf(stderr, "[menu] 2D art %s for the next start (this run: %s)\n", keymap::sharp_2d_word(g_sharp_next), keymap::sharp_2d_word(g_sharp_now));
         break;
     case Command::fullscreen: toggle_fullscreen(); break;
+    case Command::fps:
+        g_fps_on = !g_fps_on;
+        g_fps_shown = -1;  // (counted anew when it is on)
+        break;
     case Command::change_keys: g_key_note.clear(); break;  // (the menu has switched to its keys page)
     case Command::key_edit: g_key_note.clear(); break;     // (the highlighted line waits for a key now)
     case Command::key_defaults: {
@@ -1205,6 +1211,31 @@ bool menu_pointer_select() {
     SDL_GetWindowSize(g_window, &ww, &wh);
     window_pixels(pw, ph);
     return g_menu.select_at(x * pw / std::max(ww, 1), y * ph / std::max(wh, 1));
+}
+
+// PS2_MENU_TEST=<frame>:<letters>: from that frame on a letter every second and a half, o opens the menu (F1), u d l r move, x is OK, b is back, - waits
+void menu_test() {
+    static const std::string asked = ps2::os::env("PS2_MENU_TEST");
+    if (asked.empty()) return;
+    static const std::size_t colon = asked.find(':');
+    static std::size_t at = colon;
+    static Uint32 next = 0;
+    if (colon == std::string::npos || at + 1 >= asked.size() || ps2::frames_run() < std::strtoull(asked.c_str(), nullptr, 10) || SDL_GetTicks() < next) return;
+    next = SDL_GetTicks() + 1500;
+    SDL_Event e{};
+    e.type = SDL_KEYDOWN;
+    switch (asked[++at]) {
+    case 'o': e.key.keysym.scancode = SDL_SCANCODE_F1; break;
+    case 'u': e.key.keysym.scancode = SDL_SCANCODE_UP; break;
+    case 'd': e.key.keysym.scancode = SDL_SCANCODE_DOWN; break;
+    case 'l': e.key.keysym.scancode = SDL_SCANCODE_LEFT; break;
+    case 'r': e.key.keysym.scancode = SDL_SCANCODE_RIGHT; break;
+    case 'x': e.key.keysym.scancode = SDL_SCANCODE_RETURN; break;
+    case 'b': e.key.keysym.scancode = SDL_SCANCODE_ESCAPE; break;
+    default: return;
+    }
+    std::fprintf(stderr, "[menu] test: %c at frame %llu\n", asked[at], static_cast<unsigned long long>(ps2::frames_run()));
+    SDL_PushEvent(&e);
 }
 
 // Keys, buttons and the mouse for the menu. True when the event was the menu's (while it is open every key and button is).
@@ -1342,6 +1373,7 @@ void show_notice() {
 // one event, took long (docs/hitches.md).
 bool timed_poll_event(SDL_Event &e) {
     window_stage("asking the system for window events (SDL_PollEvent)");
+    menu_test();
     if (!ps2::hitch::on()) return SDL_PollEvent(&e) != 0;
     const auto t0 = ps2::hitch::Clock::now();
     const bool got = SDL_PollEvent(&e) != 0;
@@ -1619,8 +1651,7 @@ double resident_mb() {
 
 // PS2_SHOW_FPS=1: twice a second, how many of the console's frames went by per second (50 is full speed for a European game)
 void count_fps() {
-    static const bool on = ps2::os::env("PS2_SHOW_FPS") == "1";
-    if (!on) return;
+    if (!g_fps_on) return;
     static std::uint64_t start = SDL_GetPerformanceCounter();
     static int frames = 0;
     ++frames;
@@ -1994,6 +2025,9 @@ bool open_window(bool fullscreen) {
     // The inner resolution: PS2_SCALE when it is set, else the 'scale' line of keys.ini (the quick menu writes it), else 1. It is read
     // when the graphics start (run_window, after this), so setting it here is in time.
     g_scale_locked = !ps2::os::env("PS2_SCALE").empty();
+#ifdef PS2_DEKO3D_RENDER
+    g_keys.scale = 1;  // the console draws at the game's own size only: a size an earlier menu wrote there left the picture empty at every start
+#endif
     if (!g_scale_locked && g_keys.scale >= 1 && g_keys.scale <= 4) {
         ps2::os::set_env("PS2_SCALE", std::to_string(g_keys.scale));
         std::fprintf(stderr, "[video] resolution %dx from %s (scale = %d)\n", g_keys.scale, g_keys_path.c_str(), g_keys.scale);
@@ -2003,6 +2037,7 @@ bool open_window(bool fullscreen) {
         ps2::os::set_env("PS2_PACE", g_keys.pace);
         ps2::os::set_env("PS2_PACE_FROM", g_keys_path);
     }
+    g_fps_on = ps2::os::env("PS2_SHOW_FPS") == "1";
     g_scale_now = std::clamp(std::atoi(ps2::os::env("PS2_SCALE").c_str()), 1, 4);
     g_scale_next = g_scale_now;
     ps2::set_video_scale(static_cast<std::uint32_t>(g_scale_now));
