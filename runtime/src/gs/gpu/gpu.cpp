@@ -7351,7 +7351,11 @@ void draw(const State &st, const Vertex *v, int count) {
                     }
                 } else {
                     const Range used = region(setup[12], setup[13], setup[14], rect[0], rect[1], rect[2], rect[3]);
-                    const bool small = rect[2] - rect[0] < 64 && rect[3] - rect[1] < 64;
+                    // Without a TEXFLUSH the GS may still show what its texture buffer holds, so a small texture is read as it was before the batch. The
+                    // buffer is 8 KB: 2048 texels of 32 bits. Here Comes the Pain blurs a 64x64 copy of the picture over itself (CDrawGlare, the
+                    // electric box), 16 KB: taken as buffered, it added up what lay in that memory before, and the screen was white for 3 seconds.
+                    const int texels = (rect[2] - rect[0] + 1) * (rect[3] - rect[1] + 1);
+                    const bool small = rect[2] - rect[0] < 64 && rect[3] - rect[1] < 64 && texels * bits_per_pixel(setup[14]) <= 65536;
                     const bool cached = b.texflushes == g_texflushes && small && shares_frame(setup, b);
                     const bool same = shares_frame(setup, b);
                     bool frame = !cached && (same ? drawn_under(b, rect) : used.overlaps(b.fb_range.lo, b.fb_range.hi));
