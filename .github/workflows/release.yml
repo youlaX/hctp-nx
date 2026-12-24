@@ -1,0 +1,26 @@
+# hctp-nx: a pushed version tag (v1.2) becomes a GitHub release with the game program, for updating an
+# installed game. The notes are installer/release/notes/<tag>.md.
+name: release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: The program is the one in the manifest
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os
+          m = json.load(open('installer/release/manifest.json'))
+          assert 'v' + m['version'] == os.environ['GITHUB_REF_NAME'], m['version']
+          for f in m['release']:
+              assert hashlib.sha256(open('installer/release/' + f['name'], 'rb').read()).hexdigest() == f['sha256'], f['name']
+          PY
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" installer/release/HCTP.nro --verify-tag --title "Update ${GITHUB_REF_NAME#v}" --notes-file "installer/release/notes/$GITHUB_REF_NAME.md"

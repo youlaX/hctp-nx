@@ -1,5 +1,5 @@
 {
- "version": "1.0.0",
+ "version": "1.2",
  "edition": "PlayStation 2, Europe",
  "disc_id": "SLES-52036",
  "boot": "SLES_520.36",
@@ -8,12 +8,12 @@
   {
    "name": "HCTP.nro",
    "to": "HCTP.nro",
-   "sha256": "d6fd5f49209e9a936a4dc0353ce490e77931a6fdd917df4e7e8c335c0df13041"
+   "sha256": "b74925a6650ed2461db8b84256c92f5711a18e26eecd01588551c1c3c6aefc5d"
   },
   {
    "name": "launch.txt",
    "to": "launch.txt",
-   "sha256": "a4bc4a99fe7879b5d0a60f649b7758b410c3ba55fc4cb114085d0613e0c7f75b"
+   "sha256": "ff0e4eddc9cf2312f751bf2f3d59ada163fbc93a6867d65d2711eb51ab8f911a"
   },
   {
    "name": "LICENSES.txt",

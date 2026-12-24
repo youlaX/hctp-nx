@@ -16,11 +16,12 @@ The page explains the three steps. It checks the disc before it starts, and comp
 ## A new version (developers)
 
 ```bash
-python installer/tools/make_release.py --nro build/switch-deko/ps2run.nro --disc <extracted disc folder> --version 1.0.1
+python installer/tools/make_release.py --nro build/switch-deko/ps2run.nro --disc <extracted disc folder> --version 1.3
 node installer/test/full_node.mjs <disc.iso> build/installer-test/node.zip
 python installer/test/check_zip.py build/installer-test/node.zip <extracted disc folder>
 ```
 
-A push to `main` that changes `installer/` publishes the page (`.github/workflows/installer-pages.yml`).
+A push to `main` that changes `installer/` publishes the page (`.github/workflows/installer-pages.yml`). A pushed tag `v1.3` makes the GitHub
+release with `HCTP.nro` (`.github/workflows/release.yml`); its text is `installer/release/notes/v1.3.md`.
 
 Credits and licences: [NOTICES.md](NOTICES.md).
